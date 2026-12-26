@@ -4,7 +4,8 @@ import subprocess
 import tempfile
 
 source = (Path(__file__).resolve().parents[1] / "src/radio.c").read_text(encoding="utf8")
-events = source[source.index("static portMUX_TYPE wifi_guard"):source.index("#endif\n\nvoid radio_start")]
+events = source[source.index("static portMUX_TYPE wifi_guard"):source.index("#endif\n\n#if BRIDGE_AP")]
+scoring = source[source.index("static const uint8_t candidates"):source.index("static uint8_t startup_channel")]
 retry = source[source.index("    bool associated ="):source.index("    if (!associated ||")]
 
 stubs = r"""
@@ -31,6 +32,14 @@ test = r"""
     return associated ? 1 : -1;
 }
 int main(void) {
+    uint32_t scores[3] = {0};
+    assert(choose_channel(scores) == 6);
+    weigh(scores, 6, -45);
+    assert(choose_channel(scores) == 1);
+    weigh(scores, 2, -55);
+    assert(choose_channel(scores) == 11);
+    weigh(scores, 11, -85);
+    assert(choose_channel(scores) == 11);
     now = UINT32_MAX - 500;
     wifi_event(NULL, 0, WIFI_EVENT_STA_START, NULL);
     result = ESP_ERR_WIFI_CONN;
@@ -60,7 +69,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "station.exe"
     subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
-                   input=stubs + events + "static int poll_station(void) {\n" + retry.replace("return false;", "return -1;") + test,
+                   input=stubs + scoring + events + "static int poll_station(void) {\n" + retry.replace("return false;", "return -1;") + test,
                    text=True, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
     print("Station retry and tick wrap OK")

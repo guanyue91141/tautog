@@ -418,11 +418,28 @@ def diagnostics(dev):
             struct.unpack("<6IiI", data[32:]))
 
 
+def performance(dev):
+    data = dev.request(0xc1, 0x39, length=64)
+    if len(data) != 64 or data[:4] != b"PF03":
+        raise ValueError("Invalid PERF3 snapshot")
+    (active, ms, idle, cpu, free, minimum, largest, psram, channel, rssi,
+     mean, completions, waiting, fifo, batch) = struct.unpack("<9Ii5I", data[4:])
+    if active > 1 or idle > 1000:
+        raise ValueError("Invalid PERF3 counters")
+    if not cpu:
+        return "No session sample yet"
+    return (f"active={active} elapsed_ms={ms} idle={idle/10:.1f}% cpu_mhz={cpu} "
+            f"internal_free={free} internal_min={minimum} largest_dma={largest} "
+            f"psram={psram} channel={channel} rssi={rssi} "
+            f"mean_in_est={mean} completions={completions} tcp_wait_ms={waiting} "
+            f"fifo={fifo} batch={batch}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", type=int, default=0)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "status", "diag", "recv", "echo"):
+    for name in ("list", "status", "diag", "perf", "recv", "echo"):
         sub.add_parser(name)
     sub.add_parser("send").add_argument("text")
     sub.add_parser("bench").add_argument("size", type=int, nargs="?", default=1048576)
@@ -446,11 +463,13 @@ def main():
         version, role, link, busy = status[:4]
         if version != 3:
             raise ValueError("Unsupported firmware")
-        if args.cmd in ("status", "diag"):
+        if args.cmd in ("status", "diag", "perf"):
             print("AP" if role else "Station", status[4:10].hex().upper(),
                   "TCP:", bool(link), "In use:", bool(busy))
             if args.cmd == "diag":
                 print(diagnostics(dev))
+            elif args.cmd == "perf":
+                print(performance(dev))
         elif busy:
             raise OSError("Terminal is using the wireless bridge")
         elif not link:

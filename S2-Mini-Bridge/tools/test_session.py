@@ -17,7 +17,8 @@ stubs = r"""
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#define BRIDGE_VERSION "0.3.2"
+void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
+#define BRIDGE_VERSION "0.3.3"
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
@@ -118,6 +119,8 @@ int main(void){
         assert(session_snapshot().phase==S3_CLOSING && !cmd(KEEP3));
         report_link(NULL,NULL);
     }
+    assert(query(PERF3,0,64) && !memcmp(reply_copy,"PF03",4));
+    assert(!query(PERF3,0,63) && !query(PERF3,1,64));
     assert(query(DIAG3,0,64) && !strcmp((char*)reply_copy,BRIDGE_VERSION));
     assert(diag.counters[LINKS]==1000 && diag.counters[EXPIRED]==1 && diag.counters[SESSIONS]==999);
     return 0;

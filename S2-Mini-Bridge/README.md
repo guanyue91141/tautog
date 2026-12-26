@@ -1,4 +1,4 @@
-# ESP32-S2-Mini 双向无线桥 · 固件 0.3.2
+# ESP32-S2-Mini 双向无线桥 · 固件 0.3.3
 
 [返回 Tautog](../README.md) · [桌面程序使用说明](../交付/使用说明.md) · [硬件与链路排查](../交付/硬件与链路排查.md)
 
@@ -24,7 +24,7 @@ A 板烧录 `ap`，B 板烧录 `station`。各用 USB 接入一台电脑，A 板
 > [!WARNING]
 > 默认 [src/pair.h](src/pair.h) 中的 SSID 和密码已公开，其他人可以复制同一配对。实际运维请先生成独立凭据。此前烧录过公开凭据的两块板也需要一起更新。
 
-1. 下载[仓库的源码 ZIP](https://github.com/guanyue91141/tautog/archive/refs/tags/v0.3.3.zip)，解压到独立目录，例如 `C:/tautog-build`。以下步骤在**解压副本**的 `S2-Mini-Bridge` 目录执行，避免把新生成的私密凭据提交到 Git。
+1. 下载[仓库的源码 ZIP](https://github.com/guanyue91141/tautog/archive/refs/heads/main.zip)，解压到独立目录，例如 `C:/tautog-build`。以下步骤在**解压副本**的 `S2-Mini-Bridge` 目录执行，避免把新生成的私密凭据提交到 Git。
 2. 将 `src/pair.h` 改名为 `src/pair.public.h`。首次执行 `pio run` 时，[配对脚本](tools/pair.py) 会在原位置创建随机 SSID 和 128 位随机口令。保留原文件时会直接使用公开凭据。
 3. 在同一个目录一次构建 AP 和 Station。妥善保存新生成的 `pair.h` 和固件包。换电脑重新编译时沿用这份私有文件，换配对密码时同时更新两块板。
 
@@ -36,13 +36,14 @@ A 板烧录 `ap`，B 板烧录 `station`。各用 USB 接入一台电脑，A 板
 pio run
 python tools/test_bridge.py
 python tools/test_session.py
+python tools/test_performance.py
 python tools/test_station.py
 python tools/test_transfer.py
 python tools/test_usb_batch.py
 python tools/package_pair.py
 ```
 
-打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.2.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
+打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.3.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
 
 ## 烧录两块板
 
@@ -118,9 +119,22 @@ sudo python3 tools/bridge.py status
 
 当 USB IN 有数据待送且无法写入时，固件每 100 ms 检查 TCP 错误和对端关闭。连续 15 秒没有写入进展时结束本代，reason 记录为 9。
 
-## 0.3.2 的批量传输
+## 0.3.3 性能参数
 
-USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 1024 字节 DMA 暂存区，一次最多提交 16 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。USB 收发完成时通知桥接任务，空闲等待最多一个系统时钟节拍后检查 TCP 和复位信号。
+使用新解压的工程构建，避免旧的 sdkconfig.ap、sdkconfig.station 覆盖默认配置。CPU 240 MHz、编译优化 -O2，Flash 使用 80 MHz，二级引导请求 QIO。启动时探测 PSRAM，缺失时继续使用内部内存。外部堆只对显式申请它的代码开放，USB DMA、收发队列和转发缓冲均留在片内。无需手工修改烧录命令中的 Flash 模式。
+
+AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取邻近信号加权得分最低的信道，全平或扫描失败时采用 6。启动会多花约 1 至 2 秒，连接期间保持信道。TCP 收发各 32 KiB，接收邮箱 25 项。
+
+完成一轮回显或终端传输并释放设备后运行 `python tools/bridge.py perf`。首次会话之前显示 No session sample yet。每秒及转发结束时发布快照，空闲重连保留上一轮结果。
+
+- active、elapsed_ms、idle、cpu_mhz 表示当前是否在转发、累计时长、会话平均 CPU 空闲率和配置主频。
+- internal_free、internal_min、largest_dma、psram 为内部堆剩余量、上电后内部堆低水位、最大连续 DMA 可用块、外部堆总量，单位 B。
+- channel、rssi 是采样时的信道和对端信号强度（dBm，0 表示无读数）。末次采样如果对端已断开，信号可能为 0。
+- mean_in_est 是送入 USB IN 的字节数除以完成次数 completions 的估算值，包含在途数据和零长度包。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
+
+## 0.3.3 的批量传输
+
+USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 DMA 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 4096 B。转发阶段等待 TCP 就绪或 USB 完成通知，最长等待 5 ms 后重新检查状态。
 
 Windows 和 Linux 无线终端各预提交两次 4096 字节读取，按提交顺序消费实际收到的字节。短包可提前完成读取，零长度包不会关闭终端。两端应用的发送分块参数保持独立。
 
@@ -129,7 +143,7 @@ Windows 和 Linux 无线终端各预提交两次 4096 字节读取，按提交�
 ## 接口约定
 
 - 唯一接口的 `bInterfaceClass/bInterfaceSubClass/bInterfaceProtocol` 为 07/00/00。Bulk OUT `0x01`，Bulk IN `0x81`，最大包长 64 B。USB 产品字符串和接口字符串都是 Printer。固件只传递字节，应用自行分帧。测试工具采用 S2B1、4 字节小端长度、32 字节 SHA-256 和负载，单条消息最大 64 MiB。校验用于发现传输错误。
-- 控制端点使用接口 0。IN 0xC1 读取状态（0x30，26 字节）、授权（0x36，64 字节）、会话状态（0x37，34 字节）与诊断（0x34，64 字节）。诊断以 16 字节版本字符串开头，后接表中顺序的 12 个小端 32 位字段。
+- 控制端点使用接口 0。IN 0xC1 读取状态（0x30，26 字节）、授权（0x36，64 字节）、会话状态（0x37，34 字节）与诊断（0x34，64 字节）。新增 0x39 性能快照（64 字节），原有 0x34 诊断以 16 字节版本字符串开头，后接表中顺序的 12 个小端 32 位字段。
 - 每次 TCP 建连，两板各生成 16 字节随机数，结合烧录时的共同凭据派生本代临时密钥。主机用 16 字节代次和本机 16 字节随机数组成令牌，经 OUT 0x41 提交占用（0x31）、续期（0x32）、就绪（0x35）、释放（0x33）或中止（0x38）。
 - 只有本地 USB 完成 S3TX/S3RX 同步、两端角色匹配后才转发。应用每 750 ms 续期。ACTIVE 阶段正常释放会进入 DRAINING（阶段 7），最多用 2 秒排空 USB OUT 和待发 TCP 数据，超时记录为原因 8。中止、复位或 5 秒未续期直接关闭并重建 TCP。旧终端随连接结束。
 - 终端使用 Noise NNpsk0 验证并加密。两端上位机须使用相同的应用协议，终端正常结束时先交换加密结束帧和确认帧，再释放板卡。工具的 S2B1 回显单独进行，测试请使用随机数据。桥接不提供离线排队、断点续传或多对一。

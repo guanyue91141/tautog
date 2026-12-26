@@ -10,7 +10,8 @@ stream = (tiny / "tusb.c").read_text(encoding="utf8")
 printer = (tiny / "class/printer/printer_device.c").read_text(encoding="utf8")
 config = (root / "src/CMakeLists.txt").read_text(encoding="utf8")
 batch = int(re.search(r"CFG_TUD_PRINTER_TX_EPSIZE=(\d+)", config).group(1))
-assert batch == 1024
+assert batch == 2048
+assert "CFG_TUD_PRINTER_TX_BUFSIZE=8192" in config
 stream = stream[stream.index("bool tu_edpt_stream_write_zlp_if_needed"):
                 stream.index("uint32_t tu_edpt_stream_write_available")]
 start = printer.index("  // Data sent to host", printer.index("bool printerd_xfer_cb"))
@@ -24,7 +25,7 @@ stubs = r"""
 #include <string.h>
 #define TU_VERIFY(expr, ...) do { if (!(expr)) return 0; } while (0)
 #define TU_ASSERT(expr, ...) assert(expr)
-typedef struct { uint8_t bytes[4096]; uint16_t count; } fifo;
+typedef struct { uint8_t bytes[8192]; uint16_t count; } fifo;
 typedef struct {
     fifo ff;
     uint8_t *ep_buf;
@@ -73,7 +74,7 @@ static void finish(printer_interface_t *p) {
 """ + completion + r"""
 }
 static unsigned run(unsigned size, unsigned batch) {
-    uint8_t ep[1024], data[2048];
+    uint8_t ep[BATCH], data[4096];
     printer_interface_t p = {.tx_stream = {.mps=64, .xfer_len=batch, .ep_buf=ep, .ep_addr=0x81}};
     tu_edpt_stream_t *s = &p.tx_stream;
     received = transfers = zlp = 0;
@@ -94,12 +95,13 @@ static unsigned run(unsigned size, unsigned batch) {
     return transfers;
 }
 int main(void) {
-    unsigned lengths[] = {1, 63, 64, 65, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 1048593};
+    unsigned lengths[] = {1, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 1048593};
     for (unsigned i = 0; i < sizeof(lengths)/sizeof(*lengths); i++) run(lengths[i], BATCH);
     unsigned old = run(1048576, 64);
+    assert(run(1048576, 1024) == 1024);
     unsigned current = run(1048576, BATCH);
-    assert(old == 16384 && current == 1024);
-    printf("TinyUSB simulated 1 MiB continuous IN: %u -> %u data transfers, ZLP OK\n", old, current);
+    assert(old == 16384 && current == 512);
+    printf("TinyUSB simulated 1 MiB continuous IN: %u -> 1024 -> %u data transfers, ZLP OK\n", old, current);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

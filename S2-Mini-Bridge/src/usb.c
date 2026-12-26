@@ -102,6 +102,8 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
     if (r->bmRequestType != 0xc1 || r->wValue) return false;
     if (r->bRequest == DIAG3 && r->wLength == 64) {
         diag_read(payload);
+    } else if (r->bRequest == PERF3 && r->wLength == 64) {
+        perf_read(payload);
     } else {
         if (!session_reply(r->bRequest, payload, r->wLength)) return false;
         if (r->bRequest == STATUS3) memcpy(payload+4, mac, 6);

@@ -58,7 +58,7 @@ static int mbedtls_md_hmac(const void *info, const uint8_t *k, size_t kl, const 
     return 0;
 }
 void report_link(const uint8_t *g, const uint8_t *k) { (void)k; linked = (g != NULL); }
-static bool tud_mounted(void) { return draining ? (ticks < 50) : force_reset ? (ticks < 20) : (ra < N || rb < N); }
+static bool tud_mounted(void) { return draining ? (ticks < 150) : force_reset ? (ticks < 20) : (ra < N || rb < N); }
 static bool tud_suspended(void) { return false; }
 static size_t pressure[2];
 #define MSG_PEEK 2
@@ -74,19 +74,23 @@ static int getsockopt(int fd,int level,int option,int *value,socklen_t *size){
     *value = failure==1 ? ECONNRESET : 0;
     return 0;
 }
-void diag_peak(uint32_t n) {assert(n<=4096);}
+void diag_peak(uint32_t n) {assert(n<=8192);}
 void diag_add(unsigned i,uint32_t n){if(i==USB_FULL||i==TCP_WAIT)pressure[i==USB_FULL]+=n;}
 snapshot_t session_snapshot(void){return (snapshot_t){.phase=draining && ticks ? S3_DRAINING : force_reset&&ticks>=5?S3_CLOSING:S3_ACTIVE};}
 void session_end(uint8_t r){if(!reason) reason=r;}
 bool session_advance(uint8_t a,uint8_t b){(void)a;(void)b;assert(0);return false;}
 static void vTaskDelay(int n) { (void)n; assert(linked); assert(++ticks < 200000); }
+#define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 static size_t waits;
-#define pdTRUE 1
-static int ulTaskNotifyTake(int clear, int timeout) {
-    assert(clear == pdTRUE && timeout == 1);
+static bool measuring;
+void perf_start(void) { assert(!measuring); measuring=true; }
+void perf_bytes(uint32_t n) { assert(n<=BRIDGE_CHUNK && measuring); }
+void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
+void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
+void schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
+    assert(fd==1 && tx!=usb && !(rx && space));
     ++waits;
-    vTaskDelay(timeout);
-    return 0;
+    vTaskDelay(1);
 }
 static size_t min_sz(size_t x, size_t y) { return x < y ? x : y; }
 static int tud_printer_read_available(void) { return at < N; }
@@ -171,7 +175,7 @@ int main(void) {
     // First send sees EAGAIN, then CLOSE while 24 bytes are pending.
     // Also cover one full block plus unread OUT data in the FIFO.
     force_reset=false; draining=true;
-    for(unsigned n=24;n<=3000;n+=2976) {
+    for(unsigned n=24;n<=6000;n+=5976) {
         reset_est();
         reason=ticks=0;
         at=rb=N-n;bt=N;
@@ -185,7 +189,7 @@ int main(void) {
         at=rb=N;
         reason=probes_seen=ticks=bt=ra=0;
         transfer(1);
-        assert(!linked && bt==2048 && !ra && probes_seen>0);
+        assert(!linked && bt==BRIDGE_CHUNK && !ra && probes_seen>0);
         if(failure==4) assert(reason==END_USB_STALL && ticks>=15000 && ticks<15100);
         else assert(reason==END_TCP && ticks<110);
     }

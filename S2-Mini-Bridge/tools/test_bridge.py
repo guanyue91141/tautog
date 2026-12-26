@@ -64,11 +64,26 @@ class Protocol(unittest.TestCase):
         wire.seek(0)
         self.assertEqual(bridge.receive(dev), message)
 
+    def test_performance(self):
+        dev = Mock()
+        dev.request.return_value = struct.pack("<4s9Ii5I", b"PF03", 0, 2100, 435, 240,
+            70000, 46000, 30000, 2097152, 11, -42, 1664, 100, 41, 8192, 2048)
+        line = bridge.performance(dev)
+        dev.request.assert_called_once_with(0xc1, 0x39, length=64)
+        for item in ("idle=43.5%", "rssi=-42", "tcp_wait_ms=41", "batch=2048"):
+            self.assertIn(item, line)
+        dev.request.return_value = b"PF03" + bytes(60)
+        self.assertIn("No session", bridge.performance(dev))
+        for bad in (bytes(64), b"PF03", b"PF03" + bytes([255])*60):
+            dev.request.return_value = bad
+            with self.assertRaises(ValueError):
+                bridge.performance(dev)
+
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.2", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.3", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.2 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.3.3 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad

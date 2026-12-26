@@ -45,6 +45,63 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 }
 #endif
 
+#if BRIDGE_AP
+// Scan once, before creating the AP. Prefer 6 on ties. Weight nearby
+// overlapping channels and strong beacons more than faint distant ones.
+static const uint8_t candidates[] = {6, 1, 11};
+static void weigh(uint32_t scores[3], int channel, int rssi)
+{
+    if (channel < 1 || channel > 14) return;
+    unsigned strength = rssi > -60 ? 16 : rssi > -75 ? 4 : 1;
+    for (int i = 0; i < 3; ++i) {
+        int distance = channel - candidates[i];
+        if (distance < 0) distance = -distance;
+        if (distance < 5) scores[i] += (5 - distance) * strength;
+    }
+}
+
+static uint8_t choose_channel(const uint32_t scores[3])
+{
+    int best = 0;
+    for (int i = 1; i < 3; ++i)
+        if (scores[i] < scores[best]) best = i;
+    return candidates[best];
+}
+
+static uint8_t startup_channel(void)
+{
+    uint32_t scores[3] = {0};
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK)
+        return 6;
+    wifi_scan_config_t cfg = {.scan_type = WIFI_SCAN_TYPE_PASSIVE,
+                              .scan_time.passive = 120, .show_hidden = true};
+    uint16_t count = 0;
+    bool ok = esp_wifi_scan_start(&cfg, true) == ESP_OK &&
+              esp_wifi_scan_get_ap_num(&count) == ESP_OK;
+    for (unsigned i = 0; ok && i < count; ++i) {
+        wifi_ap_record_t record;
+        ok = esp_wifi_scan_get_ap_record(&record) == ESP_OK;
+        if (ok) weigh(scores, record.primary, record.rssi);
+    }
+    esp_wifi_clear_ap_list();
+    ESP_ERROR_CHECK(esp_wifi_stop());
+    return ok ? choose_channel(scores) : 6;
+}
+#endif
+
+int radio_rssi(void)
+{
+#if BRIDGE_AP
+    wifi_sta_list_t stations;
+    if (esp_wifi_ap_get_sta_list(&stations) == ESP_OK && stations.num > 0)
+        return stations.sta[0].rssi;
+#else
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) return ap.rssi;
+#endif
+    return 0;
+}
+
 void radio_start(void)
 {
     // Never erase existing flash automatically after a failed initialization.
@@ -59,7 +116,7 @@ void radio_start(void)
 #if BRIDGE_AP
     wifi_config_t wifi = { .ap = {
         .ssid = LINK_SSID, .password = LINK_KEY, .max_connection = 1,
-        .channel = 6, .authmode = WIFI_AUTH_WPA2_PSK
+        .channel = startup_channel(), .authmode = WIFI_AUTH_WPA2_PSK
     }};
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi));

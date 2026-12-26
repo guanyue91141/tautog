@@ -172,11 +172,13 @@ void transfer(int fd)
 
     // One owner per FIFO. Keep unsent tails instead of dropping short writes.
     // DWC2 has no single-EP DMA abort, so hosts synchronize on generation markers after reset.
-    static uint8_t tx[2048], rx[2048];
+    static uint8_t tx[BRIDGE_CHUNK], rx[BRIDGE_CHUNK];
     size_t sent = 0, got = 0, tx_size = 0, rx_size = 0;
     gate_t gate = {0};
     rx_watch_t watch = {0};
-    unsigned burst = 0;
+    bool measuring = false;
+    TickType_t slice = 0;
+    uint32_t bytes = 0;
     bool usb_full = false, tcp_wait = false;
     tud_printer_read_flush();
     tud_printer_write_clear();
@@ -195,6 +197,11 @@ void transfer(int fd)
             vTaskDelay(1);
             continue;
         }
+        if (!measuring) {
+            perf_start();
+            measuring = true;
+            slice = xTaskGetTickCount();
+        }
         bool progressed = false;
         if (sent == tx_size && tud_printer_read_available()) {
             tx_size = tud_printer_read(tx, sizeof(tx));
@@ -209,13 +216,16 @@ void transfer(int fd)
             int n = send(fd, tx + sent, tx_size - sent, 0);
             if (n == 0 || (n < 0 && !retryable())) break;
             if (n > 0) {
+                bytes += n;
                 sent += n;
+                if (tcp_wait) perf_wait(false);
                 diag_add(TCP_TX, n);
                 progressed = true;
                 tcp_wait = false;
             } else if (!tcp_wait && errno != EINTR) {
                 diag_add(TCP_WAIT, 1);
                 tcp_wait = true;
+                perf_wait(true);
             }
         }
         if (!draining && got == rx_size) {
@@ -241,7 +251,9 @@ void transfer(int fd)
             if (count) {
                 size_t written = tud_printer_write(rx + got, count);
                 got += written;
-                diag_peak(4096 - space + written);
+                diag_peak(CFG_TUD_PRINTER_TX_BUFSIZE - space + written);
+                bytes += written;
+                perf_bytes(written);
                 if (written) {
                     progressed = true;
                     stalled = false;
@@ -250,17 +262,23 @@ void transfer(int fd)
             tud_printer_write_flush();
         }
         if (!rx_healthy(&watch, fd, stalled)) break;
-        if (++burst == 16) {
-            // Even a continuous stream of notifications must let idle run.
-            burst = 0;
+        perf_sample(false);
+        TickType_t now = xTaskGetTickCount();
+        if (bytes >= 32768 || (TickType_t)(now - slice) >= pdMS_TO_TICKS(4)) {
+            // Bound CPU residency even on repeated immediate readiness.
             vTaskDelay(1);
+            slice = xTaskGetTickCount();
+            bytes = 0;
         } else if (!progressed) {
-            // USB wakes us immediately. A one-tick timeout also services TCP/reset.
-            if (!ulTaskNotifyTake(pdTRUE, 1)) burst = 0;
-        } else {
-            taskYIELD();
+            schedule_wait(fd, !draining && got == rx_size, sent < tx_size,
+                          sent == tx_size, !draining && got < rx_size);
+            if (now != xTaskGetTickCount()) {
+                slice = xTaskGetTickCount();
+                bytes = 0;
+            }
         }
     }
+    if (measuring) perf_sample(true);
     session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
     report_link(NULL, NULL);
     if (tud_mounted()) {

@@ -13,6 +13,18 @@ ROLES = ("ap", "station")
 
 def validate(role, secrets):
     directory = ROOT / ".pio" / "build" / role
+    config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
+    for key, value in {
+        "ESP_DEFAULT_CPU_FREQ_MHZ": 240, "COMPILER_OPTIMIZATION_PERF": 1,
+        "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 32768,
+        "LWIP_TCP_WND_DEFAULT": 32768, "LWIP_TCP_RECVMBOX_SIZE": 25,
+        "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
+        "FREERTOS_RUN_TIME_COUNTER_TYPE_U64": 1, "FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER": 1,
+        "ESPTOOLPY_FLASHMODE_QIO": 1, "ESPTOOLPY_FLASHFREQ_80M": 1,
+        "SPIRAM_IGNORE_NOTFOUND": 1, "SPIRAM_USE_CAPS_ALLOC": 1,
+    }.items():
+        if f"#define CONFIG_{key} {value}" not in config:
+            raise ValueError(f"{role}: stale CONFIG_{key}, rebuild in a clean directory")
     parts = {name: (directory / (name + ".bin")).read_bytes()
              for name in ("bootloader", "partitions", "firmware")}
     flash = (directory / "flash_args").read_text()
@@ -27,7 +39,7 @@ def validate(role, secrets):
     assert header == (0x50aa, 0, 0, 0x10000, 0x300000)
     app = parts["firmware"]
     assert len(app) < 0x300000
-    assert app[48:80].rstrip(b"\0") == b"0.3.2"
+    assert app[48:80].rstrip(b"\0") == b"0.3.3"
     assert all(s in app for s in secrets)
     assert bytes.fromhex("1201100200000040f003b152000201020301") in app
     assert bytes.fromhex("050f2100011c100500") in app
@@ -67,7 +79,7 @@ def main():
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()
-    path = DIST / "S2-Mini-Bridge-pair-0.3.2.zip"
+    path = DIST / "S2-Mini-Bridge-pair-0.3.3.zip"
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)
