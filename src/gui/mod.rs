@@ -319,8 +319,9 @@ impl App {
                 Ok(scan) => (scan.boards, scan.diagnostics, scan.partial_error, None),
                 Err(e) => (Vec::new(), Vec::new(), None, Some(e)),
             };
-            let prev_ready = self.info.ready;
-            let was_busy = self.board().is_some_and(|b| b.busy);
+            // A missing board and an offline board are both unready, but
+            // their status messages differ. Ignore unrelated list changes.
+            let previous = self.board().map(|b| (b.up, b.busy));
             let changed = self.boards != boards || self.info.local.is_empty();
             self.boards = boards;
             // Discovery may suggest an initial target, never replace one.
@@ -350,16 +351,21 @@ impl App {
                     }
                 })
                 .into();
-            let ready = self.board().is_some_and(|b| b.up && !b.busy);
+            let current = self.board().map(|b| (b.up, b.busy));
+            let ready = current == Some((true, false));
             let partial = partial.filter(|_| self.board().is_none());
             let failed = error.is_some() || partial.is_some();
             let recovered = std::mem::replace(&mut self.usb_scan_failed, failed) && !failed;
             if let Some(e) = error {
                 // Before STATUS succeeds the failing device has no verified
                 // identity. Keep waiting for the selected board during recovery.
-                self.pending_wireless_start = false;
-                if self.status != e.to_string() {
-                    self.note(e.to_string(), true);
+                let msg = if std::mem::take(&mut self.pending_wireless_start) {
+                    format!("已取消启动，请刷新重试 · {e}")
+                } else {
+                    e.to_string()
+                };
+                if self.status != msg {
+                    self.note(msg, true);
                 }
             } else if let Some(error) = partial {
                 let msg = if std::mem::take(&mut self.pending_wireless_start) {
@@ -373,11 +379,8 @@ impl App {
             } else if !self.pending_wireless_start
                 && (recovered
                     || self.refresh_mode == Refresh::Manual
-                    || (changed
-                        && (!self.error
-                            || self.supervisor.recovering()
-                            || prev_ready != ready
-                            || was_busy != self.board().is_some_and(|b| b.busy))))
+                    || previous != current
+                    || (changed && (!self.error || self.supervisor.recovering())))
             {
                 self.update_board_status();
             }
@@ -405,7 +408,7 @@ impl App {
                 } else if ready {
                     self.start_stop(ctx);
                 } else {
-                    self.note("无线板卡尚未就绪，请检查后重试", true);
+                    self.note("无线板卡尚未就绪，已取消启动，请检查后重试", true);
                 }
             } else if self.supervisor.recovering()
                 && ready
@@ -2001,6 +2004,34 @@ mod tests {
     }
 
     #[test]
+    fn unplug_after_offline_client_start_clears_stale_error() {
+        let mut app = App::from_config(Config::default());
+        let mut board = wireless::tests::test_board();
+        board.up = false;
+        app.cfg.wireless = true;
+        app.cfg.server = false;
+        app.cfg.board = board.serial.clone();
+        app.pending_wireless_start = true;
+        for boards in [vec![board], vec![]] {
+            let present = !boards.is_empty();
+            let (tx, rx) = mpsc::channel();
+            app.usb_scan = Some(rx);
+            tx.send(Ok(wireless::Scan {
+                partial_error: None,
+                boards,
+                diagnostics: vec![],
+            }))
+            .unwrap();
+            app.poll_usb(&Context::default());
+            assert!(app.idle() && !app.info.ready);
+            assert_eq!(app.error, present);
+            if !present {
+                assert!(app.status.contains("等待原板卡"));
+            }
+        }
+    }
+
+    #[test]
     fn transient_probe_failure_does_not_disarm_server() {
         let mut app = App::from_config(Config::default());
         app.cfg.wireless = true;
@@ -2045,7 +2076,7 @@ mod tests {
         drop(tx);
         app.poll_usb(&ctx);
         assert!(app.idle() && app.error && app.usb_scan.is_none());
-        assert!(app.status.contains("线程已退出"));
+        assert!(app.status.contains("线程已退出") && app.status.contains("已取消启动"));
         let (tx, rx) = mpsc::channel();
         app.usb_scan = Some(rx);
         tx.send(Ok(wireless::Scan {

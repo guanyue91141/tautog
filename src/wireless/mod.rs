@@ -70,7 +70,7 @@ impl Board {
     fn status(dev: &dyn Usb) -> io::Result<Self> {
         let mut b = [0; 26];
         dev.control_exact(0x30, 0, &mut b)?;
-        if b[0] != 3 || b[1..4].iter().any(|&v| v > 1) {
+        if b[0] != 3 || b[1] > 1 || b[2] > 1 || b[3] > b[2] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "无法读取 S2 V3 状态，请更新两块板的固件",
@@ -731,6 +731,32 @@ pub mod tests {
             io::ErrorKind::ConnectionAborted
         );
     }
+    #[test]
+    fn only_online_bridges_can_be_busy() {
+        struct Status(u8, u8);
+        impl Usb for Status {
+            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(op, 0x30);
+                data[..4].copy_from_slice(&[3, 1, self.0, self.1]);
+                Ok(data.len())
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        for up in [0, 1, 2, 255] {
+            for busy in [0, 1, 2, 255] {
+                assert_eq!(
+                    Board::status(&Status(up, busy)).is_ok(),
+                    matches!((up, busy), (0, 0) | (1, 0) | (1, 1))
+                );
+            }
+        }
+    }
+
     #[test]
     fn probe_preserves_errors_and_interruption_is_not_retried_forever() {
         struct Broken(io::ErrorKind);

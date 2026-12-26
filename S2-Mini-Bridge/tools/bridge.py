@@ -468,7 +468,7 @@ def main():
         version, role, link, busy = status[:4]
         if version != 3:
             raise ValueError("Unsupported firmware")
-        if max(role, link, busy) > 1:
+        if role > 1 or not busy <= link <= 1:
             raise ValueError("Invalid wireless bridge status")
         if args.cmd in ("status", "diag", "perf"):
             print("AP" if role else "Station", status[4:10].hex().upper(),

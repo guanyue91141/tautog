@@ -152,9 +152,8 @@ class Protocol(unittest.TestCase):
             with patch.object(bridge, "Device", side_effect=PermissionError()):
                 with self.assertRaises(PermissionError):
                     bridge.main()
-            for index in (1, 2, 3):
-                status = bytearray([3, 0, 1, 0]) + bytes(22)
-                status[index] = 2
+            for flags in ((2, 1, 0), (0, 2, 0), (0, 1, 2), (0, 0, 1)):
+                status = bytes([3, *flags]) + bytes(22)
                 dev = Mock()
                 dev.request.return_value = bytes(status)
                 with patch.object(bridge, "Device", return_value=dev):
