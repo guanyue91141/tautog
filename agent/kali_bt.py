@@ -8,10 +8,12 @@ import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 
 CLIENT = Path(__file__).with_name("bt-ssh.exe")
 MAX_OUTPUT = 65536
+CLOSE_TIMEOUT = 3.5
 
 
 async def discard(stream):
@@ -32,6 +34,17 @@ class Terminal:
         p, self.worker = self.worker, None
         if p is None:
             return
+        # MCP uses level-triggered cancellation. Complete teardown under the
+        # session lock before propagating cancellation or allowing a new open.
+        with anyio.CancelScope(shield=True):
+            task = asyncio.create_task(self._reap(p))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+    async def _reap(self, p):
         # EOF requests the same bounded shutdown used by a terminal client.
         # Drain both pipes even after a command timeout or output overflow.
         p.stdin.close()
@@ -39,16 +52,24 @@ class Terminal:
         readers = asyncio.gather(discard(p.stdout), stderr or discard(p.stderr),
                                  return_exceptions=True)
         try:
-            await asyncio.wait_for(p.wait(), 3.5)
+            # Process exit and pipe EOF can arrive in either order. A child
+            # inheriting an output handle must not hold the MCP lock forever.
+            await asyncio.wait_for(asyncio.gather(p.wait(), readers), CLOSE_TIMEOUT)
         except TimeoutError:
             if p.returncode is None:
                 try:
                     p.kill()
                 except ProcessLookupError:
                     pass
-            await p.wait()
-        finally:
-            await readers
+            # CPython's high-level Process exposes no public pipe close API.
+            # Release our read handles even if another process owns a writer.
+            transport = getattr(p, "_transport", None)
+            if transport is not None:
+                for fd in (1, 2):
+                    pipe = transport.get_pipe_transport(fd)
+                    if pipe is not None:
+                        pipe.close()
+            await asyncio.wait_for(p.wait(), 1)
 
     async def send(self, data):
         self.worker.stdin.write(data)
@@ -69,18 +90,7 @@ class Terminal:
             async with asyncio.timeout(45):
                 if pin:
                     await self.send(pin.encode("ascii"))
-                while True:
-                    message = await self.worker.stderr.readline()
-                    if not message:
-                        raise ConnectionError("连接已结束")
-                    if message.startswith("错误：".encode()):
-                        raise ConnectionError(message.decode(errors="replace").strip())
-                    if message.startswith(b"[SESSION3] "):
-                        event = json.loads(message.split(b" ", 1)[1])
-                        if event["phase"] == "Active":
-                            break
-                        if event["end"]:
-                            raise ConnectionError(event["message"])
+                await self.wait_active()
                 # SESSION3 Active is emitted after the encrypted PTY confirmation.
                 # A shell may have an empty prompt, so do not wait for a banner.
                 self.stderr_task = asyncio.create_task(discard(self.worker.stderr))
@@ -98,17 +108,38 @@ class Terminal:
             await self.close()
             raise
 
+    async def wait_active(self):
+        try:
+            while True:
+                message = await self.worker.stderr.readline()
+                if not message:
+                    raise ConnectionError("连接已结束")
+                if message.startswith("错误：".encode()):
+                    raise ConnectionError(message.decode(errors="replace").strip())
+                if message.startswith(b"[SESSION3] "):
+                    event = json.loads(message.split(b" ", 1)[1])
+                    if not isinstance(event, dict) or not isinstance(event.get("phase"), str):
+                        raise ValueError
+                    if event.get("end"):
+                        raise ConnectionError(event.get("message") or "终端已断开")
+                    if event["phase"] == "Active":
+                        return
+        except ValueError as exc:
+            raise ConnectionError("客户端会话状态无效或过长，请检查客户端版本") from exc
+
     async def execute(self, command, timeout):
         if not self.connected():
             raise ConnectionError("未连接，请先调用 kali_connect")
-        if not 1 <= timeout <= 45:
+        if type(timeout) is not int or not 1 <= timeout <= 45:
             raise ValueError("超时范围为 1 到 45 秒")
         if not command.strip() or any(ord(c) < 32 or ord(c) == 127 for c in command):
             raise ValueError("请输入单行命令")
         token = secrets.token_hex(12)
+        # Background children can outlive bash -c. Keep this command's pipe
+        # open until every writer finishes, within the same command timeout.
         line = (
-            f"printf '\\036{token}\\037'; /bin/bash -c {shlex.quote(command)} </dev/null; "
-            f"printf '\\036{token}:%d\\037' \"$?\"\r"
+            f"printf '\\036{token}\\037'; /bin/bash -c {shlex.quote(command)} </dev/null 2>&1 | /bin/cat; "
+            f"printf '\\036{token}:%d\\037' \"${{PIPESTATUS[0]}}\"\r"
         ).encode()
         if len(line) > 4000:
             raise ValueError("命令超出终端单行长度限制")
@@ -153,6 +184,8 @@ async def kali_connect(pin: str = "") -> dict:
     async with terminal.lock:
         try:
             await terminal.connect(pin)
+        except asyncio.LimitOverrunError as e:
+            raise ConnectionError("远端登录输出超过 64 KiB，连接已关闭") from e
         except (TimeoutError, asyncio.IncompleteReadError) as e:
             raise ConnectionError("终端未就绪，请检查 Kali 端是否选择 Bash 并开启监听") from e
         return {"connected": True}
