@@ -162,6 +162,17 @@ class Protocol(unittest.TestCase):
                 dev.claim.assert_not_called()
                 dev.close.assert_called_once()
 
+    def test_status_length_before_claim(self):
+        for n in (0, 3, 4, 25, 27):
+            dev = Mock()
+            dev.request.return_value = (bytes([3, 1, 1, 0]) + bytes(23))[:n]
+            with self.subTest(length=n), patch.object(bridge, "paths", return_value=["mock"]), patch.object(
+                    bridge, "Device", return_value=dev), patch("sys.argv", ["bridge", "recv"]):
+                with self.assertRaisesRegex(OSError, "status length"):
+                    bridge.main()
+            dev.claim.assert_not_called()
+            dev.close.assert_called_once()
+
     def test_busy_bridge_does_not_assume_owner(self):
         dev = Mock()
         dev.request.return_value = bytes([3, 0, 1, 1]) + bytes(22)

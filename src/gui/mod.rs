@@ -298,6 +298,17 @@ impl App {
             ctx.request_repaint();
         });
     }
+    fn report_scan_error(&mut self, cause: String, cancelled: String) {
+        // Preserve the action result while the same failure persists. An
+        // explicit refresh or a new start is a separate user action.
+        if std::mem::take(&mut self.pending_wireless_start) {
+            self.note(cancelled, true);
+        } else if self.status != cause
+            && (self.refresh_mode == Refresh::Manual || self.status != cancelled)
+        {
+            self.note(cause, true);
+        }
+    }
     fn poll_usb(&mut self, ctx: &Context) {
         if self.job.is_some() {
             return;
@@ -332,6 +343,9 @@ impl App {
             {
                 self.cfg.board = self.boards[0].serial.clone();
             }
+            // Require a complete inventory for auto-selection. After choosing
+            // a target, report failures only when it could not be identified.
+            let partial = partial.filter(|_| self.board().is_none());
             self.info.local = error
                 .as_ref()
                 .map(|e| {
@@ -353,29 +367,17 @@ impl App {
                 .into();
             let current = self.board().map(|b| (b.up, b.busy));
             let ready = current == Some((true, false));
-            let partial = partial.filter(|_| self.board().is_none());
             let failed = error.is_some() || partial.is_some();
             let recovered = std::mem::replace(&mut self.usb_scan_failed, failed) && !failed;
             if let Some(e) = error {
                 // Before STATUS succeeds the failing device has no verified
                 // identity. Keep waiting for the selected board during recovery.
-                let msg = if std::mem::take(&mut self.pending_wireless_start) {
-                    format!("已取消启动，请刷新重试 · {e}")
-                } else {
-                    e.to_string()
-                };
-                if self.status != msg {
-                    self.note(msg, true);
-                }
+                self.report_scan_error(e.to_string(), format!("已取消启动，请刷新重试 · {e}"));
             } else if let Some(error) = partial {
-                let msg = if std::mem::take(&mut self.pending_wireless_start) {
-                    format!("未能确认原板卡状态，已取消启动，请刷新重试 · {error}")
-                } else {
-                    format!("部分板卡读取失败，请刷新重试或手动选择 · {error}")
-                };
-                if self.status != msg {
-                    self.note(msg, true);
-                }
+                self.report_scan_error(
+                    format!("部分板卡读取失败，请刷新重试或手动选择 · {error}"),
+                    format!("未能确认原板卡状态，已取消启动，请刷新重试 · {error}"),
+                );
             } else if !self.pending_wireless_start
                 && (recovered
                     || self.refresh_mode == Refresh::Manual
@@ -1933,6 +1935,9 @@ mod tests {
         assert!(!app.info.ready && app.status.contains("等待另一块"));
         app.select_board(b.serial.clone());
         assert!(app.info.ready && app.status.contains("已就绪"));
+        scan(&mut app, vec![b.clone()], Some("other device busy".into()));
+        assert!(app.info.ready && !app.usb_scan_failed && !app.error);
+        assert_eq!(app.info.local, "USB 已连接");
         scan(&mut app, vec![a, b], None);
         assert!(app.info.ready && app.status.contains("已就绪"));
     }
@@ -2087,6 +2092,46 @@ mod tests {
         .unwrap();
         app.poll_usb(&ctx);
         assert!(!app.error && app.status.contains("接入"));
+    }
+
+    #[test]
+    fn background_scan_preserves_cancellation_until_the_cause_changes() {
+        let ctx = Context::default();
+        for partial in [false, true] {
+            let mut app = App::from_config(Config::default());
+            app.cfg.wireless = true;
+            app.cfg.board = "AABBCCDDEEFF".into();
+            app.pending_wireless_start = true;
+            let scan = |app: &mut App, cause: &str| {
+                let (tx, rx) = mpsc::channel();
+                app.usb_scan = Some(rx);
+                let result = if partial {
+                    Ok(wireless::Scan {
+                        partial_error: Some(cause.to_owned()),
+                        boards: vec![wireless::tests::test_board()],
+                        diagnostics: vec![],
+                    })
+                } else {
+                    Err(io::Error::other(cause.to_owned()))
+                };
+                tx.send(result).unwrap();
+                app.poll_usb(&ctx);
+            };
+            for _ in 0..3 {
+                scan(&mut app, "timeout");
+                assert!(app.idle() && app.error && app.status.contains("已取消启动"));
+                assert_eq!(app.log.len(), 1);
+            }
+            scan(&mut app, "busy");
+            assert!(app.status.contains("busy") && !app.status.contains("已取消启动"));
+            assert_eq!(app.log.len(), 2);
+            app.pending_wireless_start = true;
+            scan(&mut app, "busy");
+            assert!(app.status.contains("已取消启动"));
+            app.refresh_mode = Refresh::Manual;
+            scan(&mut app, "busy");
+            assert!(app.status.contains("busy") && !app.status.contains("已取消启动"));
+        }
     }
 
     #[test]

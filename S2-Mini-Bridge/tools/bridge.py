@@ -465,6 +465,8 @@ def main():
         raise
     try:
         status = dev.request(0xc1, 0x30, length=26)
+        if len(status) != 26:
+            raise OSError("Invalid wireless bridge status length")
         version, role, link, busy = status[:4]
         if version != 3:
             raise ValueError("Unsupported firmware")
