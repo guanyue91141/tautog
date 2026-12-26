@@ -222,12 +222,12 @@ class Device:
             self.write(b"S3TX" + self._owner)
             marker = b"S3RX" + self._owner
             window = self.read(len(marker))
-            for _ in range(8193):
-                if window == marker:
-                    break
+            remaining = 8192  # Discarded prefix, excluding the marker itself.
+            while window != marker:
+                if not remaining:
+                    raise OSError("Stale USB stream")
+                remaining -= 1
                 window = window[1:] + self.read(1)
-            else:
-                raise OSError("Stale USB stream")
             self.command(0x35)
             deadline = time.monotonic() + 10
             while self.state() != 5:

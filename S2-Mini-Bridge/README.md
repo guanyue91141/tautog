@@ -125,7 +125,7 @@ sudo python3 tools/bridge.py status
 
 AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取主、副信道邻近信号加权得分最低的信道，全平或扫描失败时采用 6，驱动初始化失效则按系统错误处理。启动会多花约 1 至 2 秒，连接期间保持信道。TCP 收发各 32 KiB，接收邮箱 25 项。
 
-完成一轮回显或终端传输并释放设备后运行 `python tools/bridge.py perf`。首次会话之前显示 No session sample yet。每秒及转发结束时发布快照，空闲重连保留上一轮结果。
+完成一轮回显或终端传输并释放设备后运行 `python tools/bridge.py perf`。首次会话之前显示 No session sample yet。每秒及转发结束时发布快照，空闲重连保留上一轮结果。若首次转发循环前已收到关闭请求，仍排空已接收的 OUT 数据，保留上次快照。
 
 - active、elapsed_ms、idle、cpu_mhz 表示当前是否在转发、累计时长、会话平均 CPU 空闲率和采样时的主频。
 - internal_free、internal_min、largest_dma、psram 为内部堆剩余量、上电后内部堆低水位、最大连续 DMA 可用块、外部堆总量，单位 B。

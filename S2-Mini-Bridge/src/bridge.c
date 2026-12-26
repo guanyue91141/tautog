@@ -176,7 +176,7 @@ void transfer(int fd)
     size_t sent = 0, got = 0, tx_size = 0, rx_size = 0;
     gate_t gate = {0};
     rx_watch_t watch = {0};
-    bool measuring = false;
+    bool started = false, measuring = false;
     TickType_t slice = 0;
     uint32_t bytes = 0;
     bool usb_full = false, tcp_wait = false;
@@ -195,16 +195,13 @@ void transfer(int fd)
             if (!gate.announced || !gate.peer) vTaskDelay(1);
             continue;
         }
-        // CLOSE can precede the first active iteration. Preserve the last
-        // measurement if there is no payload to drain.
-        if (!measuring && draining && !tud_printer_read_available()) {
-            session_end(END_CLOSE);
-            break;
-        }
-        if (!measuring) {
-            perf_start();
-            measuring = true;
+        // If CLOSE wins the race with the first ACTIVE iteration, still
+        // forward accepted OUT data but retain the last active PERF sample.
+        if (!started) {
+            started = true;
             slice = xTaskGetTickCount();
+            measuring = !draining;
+            if (measuring) perf_start();
         }
         bool progressed = false;
         if (sent == tx_size && tud_printer_read_available()) {
@@ -222,14 +219,14 @@ void transfer(int fd)
             if (n > 0) {
                 bytes += n;
                 sent += n;
-                if (tcp_wait) perf_wait(false);
+                if (measuring && tcp_wait) perf_wait(false);
                 diag_add(TCP_TX, n);
                 progressed = true;
                 tcp_wait = false;
             } else if (!tcp_wait && errno != EINTR) {
                 diag_add(TCP_WAIT, 1);
                 tcp_wait = true;
-                perf_wait(true);
+                if (measuring) perf_wait(true);
             }
         }
         if (!draining && got == rx_size) {
@@ -265,7 +262,7 @@ void transfer(int fd)
             tud_printer_write_flush();
         }
         if (!rx_healthy(&watch, fd, stalled)) break;
-        perf_sample(false);
+        if (measuring) perf_sample(false);
         TickType_t now = xTaskGetTickCount();
         if (bytes >= 32768 || (TickType_t)(now - slice) >= pdMS_TO_TICKS(4)) {
             // Bound CPU residency even on repeated immediate readiness.

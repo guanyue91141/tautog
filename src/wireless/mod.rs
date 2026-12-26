@@ -400,14 +400,17 @@ impl Link {
     fn sync(&mut self, marker: &[u8; 36]) -> io::Result<()> {
         let mut window = [0; 36];
         self.read_exact(&mut window)?;
-        for _ in 0..=8192 {
-            if &window == marker {
-                return Ok(());
+        // The budget counts discarded bytes, excluding the marker itself.
+        let mut remaining = 8192;
+        while &window != marker {
+            if remaining == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "无线同步失败"));
             }
+            remaining -= 1;
             window.rotate_left(1);
             self.read_exact(&mut window[35..])?;
         }
-        Err(io::Error::new(io::ErrorKind::InvalidData, "无线同步失败"))
+        Ok(())
     }
 }
 impl Read for Link {
@@ -667,6 +670,34 @@ pub mod tests {
             }
             assert_eq!(received, data);
         }
+    }
+
+    #[test]
+    fn sync_checks_last_offset_without_reading_past_it() {
+        let marker = [7; 36];
+        for prefix in [0, 2048, 8192, 8193] {
+            let mut bytes = vec![0; prefix];
+            bytes.extend_from_slice(&marker);
+            bytes.push(42);
+            let mut link = scripted_input(bytes.chunks(READ_SIZE).map(Vec::from).collect());
+            let result = link.sync(&marker);
+            let mut tail = Vec::new();
+            if prefix <= 8192 {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                tail.push(7);
+            }
+            tail.push(42);
+            let mut received = vec![0; tail.len()];
+            link.read_exact(&mut received).unwrap();
+            assert_eq!(received, tail);
+        }
+        let mut link = scripted_input(vec![vec![0; 4096], vec![0; 4096], vec![0; 36]]);
+        assert_eq!(
+            link.sync(&marker).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

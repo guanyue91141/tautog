@@ -81,8 +81,8 @@ static unsigned voluntary;
 static void vTaskDelay(int n) { (void)n; assert(linked); ++voluntary; assert(++ticks < 200000); }
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 static size_t waits;
-static bool measuring, immediate, sparse, empty_close;
-void perf_start(void) { assert(!measuring && !empty_close); measuring=true; }
+static bool measuring, immediate, sparse, drain_only;
+void perf_start(void) { assert(!measuring && !drain_only); measuring=true; }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
 bool schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
@@ -194,11 +194,17 @@ int main(void) {
     // First send sees EAGAIN, then CLOSE while 24 bytes are pending.
     // Also cover one full block plus unread OUT data in the FIFO.
     force_reset=false; draining=true;
-    empty_close=true;
-    at=bt=rb=ra=N; reason=0; ticks=1;
-    reset_est(); transfer(1);
-    assert(!linked && reason==END_CLOSE);
-    empty_close=false;
+    drain_only=true;
+    // No ACTIVE iteration. Exercise empty CLOSE and a blocked drain with
+    // a short write tail and more bytes waiting in the USB FIFO.
+    for(unsigned n=0;n<=6000;n+=6000) {
+        at=rb=N-n; bt=ra=N; reason=0; ticks=7;
+        memset(out_b+rb,0,n);
+        reset_est(); transfer(1);
+        assert(!linked && !measuring && reason==END_CLOSE && rb==N);
+        if(n) assert(ticks>7 && !memcmp(out_b+N-n,a+N-n,n));
+    }
+    drain_only=false;
     for(unsigned n=24;n<=6000;n+=5976) {
         reset_est();
         reason=ticks=0;

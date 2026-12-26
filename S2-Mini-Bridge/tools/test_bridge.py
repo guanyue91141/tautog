@@ -152,6 +152,35 @@ class Protocol(unittest.TestCase):
         dev.release.assert_called_once_with(abort=True)
         dev.close.assert_called_once()
 
+    def test_sync_window_boundary(self):
+        gen, nonce = bytes(range(16)), b"n" * 16
+        marker = b"S3RX" + gen + nonce
+        for prefix in (0, 2048, 8192, 8193, None):
+            with self.subTest(prefix=prefix):
+                dev = object.__new__(bridge.Device)
+                dev.fd = dev.usb = None
+                dev.command = Mock()
+                dev.state = Mock(side_effect=[2, 5])
+                dev.write = Mock()
+                data = bytes(8228) if prefix is None else bytes(prefix) + marker + b"tail"
+                stream = io.BytesIO(data)
+
+                def read_exact(n):
+                    chunk = stream.read(n)
+                    self.assertEqual(len(chunk), n, "read beyond sync window")
+                    return chunk
+
+                dev.read = read_exact
+                with patch.object(bridge.secrets, "token_bytes", return_value=nonce):
+                    if prefix is None or prefix > 8192:
+                        with self.assertRaisesRegex(OSError, "Stale USB stream"):
+                            dev.claim(gen)
+                        self.assertEqual(stream.tell(), 8228)
+                    else:
+                        dev.claim(gen)
+                        dev.release()
+                        self.assertEqual(stream.read(), b"tail")
+
     def test_session_claim_and_release(self):
         dev = object.__new__(bridge.Device)
         dev.fd = 1
