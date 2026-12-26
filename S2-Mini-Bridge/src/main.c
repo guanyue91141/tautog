@@ -49,8 +49,11 @@ void app_main(void)
 bool __real_usbd_edpt_xfer(uint8_t, uint8_t, uint8_t *, uint16_t, bool);
 bool __wrap_usbd_edpt_xfer(uint8_t port, uint8_t ep, uint8_t *buf, uint16_t len, bool is_isr)
 {
-    if (ep == 0x81 && len) perf_submit();
-    return __real_usbd_edpt_xfer(port, ep, buf, len, is_isr);
+    bool tracked = ep == 0x81 && len;
+    if (tracked) perf_submit();
+    bool accepted = __real_usbd_edpt_xfer(port, ep, buf, len, is_isr);
+    if (tracked && !accepted) perf_complete(0);
+    return accepted;
 }
 
 bool __real_printerd_xfer_cb(uint8_t, uint8_t, xfer_result_t, uint32_t);

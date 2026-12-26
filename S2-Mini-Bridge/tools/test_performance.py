@@ -81,8 +81,9 @@ static int lwip_select(int n, fd_set *rd, fd_set *wr, void *err, struct timeval 
 }
 typedef int xfer_result_t;
 #define XFER_RESULT_SUCCESS 0
+static bool reject;
 bool __real_usbd_edpt_xfer(uint8_t p,uint8_t e,uint8_t *b,uint16_t l,bool i){
-    (void)p;(void)e;(void)b;(void)l;(void)i;return true;
+    (void)p;(void)e;(void)b;(void)l;(void)i;return !reject;
 }
 bool __real_printerd_xfer_cb(uint8_t p,uint8_t e,xfer_result_t r,uint32_t n){
     (void)p;(void)e;(void)r;(void)n;return true;
@@ -135,6 +136,11 @@ int main(void){
     perf_start(); perf_sample(true); perf_read((uint8_t*)&out);
     assert(!out.active && !out.wait_ms && !out.mean_in && !out.completions);
     submit(36); perf_start(); complete(36);  // previous sync
+    reject=true;
+    assert(!__wrap_usbd_edpt_xfer(0,0x81,NULL,2048,false));
+    assert(!in.pending);
+    complete(36);
+    reject=false;
     submit(2048); complete(2048);
     submit(0); complete(0);
     submit(128); assert(__wrap_printerd_xfer_cb(0,0x81,1,128));

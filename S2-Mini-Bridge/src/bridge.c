@@ -180,8 +180,6 @@ void transfer(int fd)
     TickType_t slice = 0;
     uint32_t bytes = 0;
     bool usb_full = false, tcp_wait = false;
-    tud_printer_read_flush();
-    tud_printer_write_clear();
     report_link(generation, key);
     mbedtls_platform_zeroize(key, sizeof(key));
     ESP_LOGI(TAG, "connected");
@@ -194,8 +192,14 @@ void transfer(int fd)
         bool draining = current.phase == S3_DRAINING;
         if (!draining && current.phase != S3_ACTIVE) {
             if (!gate_step(fd, &gate, current)) break;
-            vTaskDelay(1);
+            if (!gate.announced || !gate.peer) vTaskDelay(1);
             continue;
+        }
+        // CLOSE can precede the first active iteration. Preserve the last
+        // measurement if there is no payload to drain.
+        if (!measuring && draining && !tud_printer_read_available()) {
+            session_end(END_CLOSE);
+            break;
         }
         if (!measuring) {
             perf_start();
@@ -279,8 +283,4 @@ void transfer(int fd)
     if (measuring) perf_sample(true);
     session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
     report_link(NULL, NULL);
-    if (tud_mounted()) {
-        tud_printer_read_flush();
-        tud_printer_write_clear();
-    }
 }

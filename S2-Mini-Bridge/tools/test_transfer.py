@@ -33,8 +33,6 @@ static int setsockopt(int fd, int level, int opt, const void *val, size_t len) {
 #define fcntl(...) 0
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
-#define tud_printer_read_flush() ((void)0)
-#define tud_printer_write_clear() ((void)0)
 #define tud_printer_write_flush() ((void)0)
 #define taskYIELD() ((void)0)
 #define mbedtls_platform_zeroize(p,n) memset(p,0,n)
@@ -83,8 +81,8 @@ static unsigned voluntary;
 static void vTaskDelay(int n) { (void)n; assert(linked); ++voluntary; assert(++ticks < 200000); }
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 static size_t waits;
-static bool measuring, immediate, sparse;
-void perf_start(void) { assert(!measuring); measuring=true; }
+static bool measuring, immediate, sparse, empty_close;
+void perf_start(void) { assert(!measuring && !empty_close); measuring=true; }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
 bool schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
@@ -196,6 +194,11 @@ int main(void) {
     // First send sees EAGAIN, then CLOSE while 24 bytes are pending.
     // Also cover one full block plus unread OUT data in the FIFO.
     force_reset=false; draining=true;
+    empty_close=true;
+    at=bt=rb=ra=N; reason=0; ticks=1;
+    reset_est(); transfer(1);
+    assert(!linked && reason==END_CLOSE);
+    empty_close=false;
     for(unsigned n=24;n<=6000;n+=5976) {
         reset_est();
         reason=ticks=0;

@@ -42,6 +42,9 @@ typedef struct {
 #define MS_CODE 0x20
 static uint8_t input[120],output[36],host[32],peer;
 static size_t pos,len,writes,announced;
+static unsigned rx_resets, tx_resets;
+static void tud_printer_read_flush(void){++rx_resets;len=pos=0;}
+static void tud_printer_write_clear(void){++tx_resets;writes=0;}
 static unsigned tud_printer_read(void *p,unsigned n){
     if(n>7)n=7;
     if(n>len-pos)n=len-pos;
@@ -93,7 +96,14 @@ int main(void){
         assert(gate_step(1,&gate,session_snapshot()));
         assert(!writes && !announced && !pos);
         host[0]^=1;assert(!cmd(CLAIM3));host[0]^=1;
-        assert(cmd(CLAIM3) && !cmd(CLAIM3) && !cmd(READY3));
+        assert(rx_resets==i && tx_resets==i);
+        len=72; writes=36;
+        assert(cmd(CLAIM3) && !len && !writes);
+        assert(rx_resets==i+1 && tx_resets==i+1);
+        len=7; writes=3;
+        assert(!cmd(CLAIM3) && !cmd(READY3) && len==7 && writes==3);
+        assert(rx_resets==i+1 && tx_resets==i+1);
+        len=writes=0;
         fail_xfer=true;assert(!query(GRANT3,0,64));fail_xfer=false;
         assert(query(GRANT3,0,64)&&!memcmp(reply_copy+32,key,32));
         host[16]^=1;assert(!cmd(KEEP3)&&!cmd(CLOSE3));host[16]^=1;

@@ -84,6 +84,14 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
     }
     if (stage == CONTROL_STAGE_DATA && r->bmRequestType == 0x41) {
         bool ok = session_control(r->bRequest, r->wValue, payload);
+        // Only the TinyUSB task may reset the FIFO indices. Its endpoint
+        // completions are serialized with this callback. The bridge is
+        // gated until CLAIM and the host waits for control status before
+        // sending S3TX. Never discard bytes on a rejected/repeated CLAIM.
+        if (ok && r->bRequest == CLAIM3) {
+            tud_printer_read_flush();
+            tud_printer_write_clear();
+        }
         if (ok && (r->bRequest == CLOSE3 || r->bRequest == ABORT3)) schedule_wake();
         memset(payload, 0, sizeof(payload));
         return ok;

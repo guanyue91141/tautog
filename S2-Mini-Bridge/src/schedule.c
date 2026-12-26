@@ -43,6 +43,7 @@ bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_
             FD_ZERO(&wr);
             if (want_rx) FD_SET(fd, &rd);
             if (want_tx) FD_SET(fd, &wr);
+            // IDF adds a guard tick (two ticks on the pure timeout path).
             struct timeval timeout = {.tv_usec = 1000};
             rc = lwip_select(fd + 1, &rd, &wr, NULL, &timeout);
         } else {

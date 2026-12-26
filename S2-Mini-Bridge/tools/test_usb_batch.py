@@ -109,3 +109,42 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBATCH=%d" % batch,
                     "-x", "c", "-", "-o", str(exe)], input=stubs + stream + test, text=True, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
+
+# The control callback and IN completion run serially in the TinyUSB task.
+# Exercise both orders at every valid ring index with the real FIFO.
+with tempfile.TemporaryDirectory() as tmp:
+    a=Path(tmp)
+    (a/'tusb_config.h').write_text('''#define CFG_TUSB_MCU OPT_MCU_NONE
+#define CFG_TUSB_OS OPT_OS_NONE
+#define CFG_TUD_ENABLED 1
+#define CFG_TUD_ENDPOINT0_SIZE 64
+#define TUP_DCD_ENDPOINT_MAX 8
+''', encoding='ascii')
+    (a/'check.c').write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "osal/osal.h"
+#include "common/tusb_fifo.h"
+int main(void) {
+    tu_fifo_t f={0};
+    static unsigned char buf[8192], dst[2048];
+    unsigned char marker[36]={1,2,3};
+    assert(tu_fifo_config(&f,buf,sizeof buf,true));
+    unsigned max=0, cases=0;
+    for(unsigned i=0;i<16384;++i) for(unsigned n=0;n<=8192;n+=256) {
+        for(int before=0;before<=1;++before){
+            f.rd_idx=i; f.wr_idx=(i+n)%16384;
+            unsigned prefix=before ? tu_fifo_read_n(&f,dst,sizeof dst) : sizeof dst;
+            tu_fifo_clear(&f);
+            assert(!tu_fifo_read_n(&f,dst,sizeof dst) && tu_fifo_remaining(&f)==8192);
+            assert(tu_fifo_write_n(&f,marker,36)==36);
+            assert(tu_fifo_read_n(&f,dst,sizeof dst)==36 && !memcmp(dst,marker,36));
+            if(max<prefix) max=prefix;
+            ++cases;
+        }
+    }
+    assert(max==2048 && cases==1081344);
+    printf("Serialized TinyUSB FIFO boundaries %u, max DMA prefix %u\n",cases,max);
+}''', encoding='ascii')
+    cmd=['gcc','-std=c11','-O2',f'-I{a}',f'-I{tiny}',str(a/'check.c'),str(tiny/'common/tusb_fifo.c'),'-o',str(a/'check.exe')]
+    subprocess.run(cmd,check=True)
+    subprocess.run([a/'check.exe'],check=True)

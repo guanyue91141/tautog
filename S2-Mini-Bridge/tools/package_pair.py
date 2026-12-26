@@ -18,12 +18,14 @@ def validate(role, secrets):
         "ESP_DEFAULT_CPU_FREQ_MHZ": 240, "COMPILER_OPTIMIZATION_PERF": 1,
         "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 32768,
         "LWIP_TCP_WND_DEFAULT": 32768, "LWIP_TCP_RECVMBOX_SIZE": 25,
-        "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
+        "FREERTOS_UNICORE": 1, "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
         "FREERTOS_RUN_TIME_COUNTER_TYPE_U64": 1, "FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER": 1,
         "ESPTOOLPY_FLASHMODE_QIO": 1, "ESPTOOLPY_FLASHFREQ_80M": 1,
     }.items():
         if f"#define CONFIG_{key} {value}" not in config:
             raise ValueError(f"{role}: stale CONFIG_{key}, rebuild in a clean directory")
+    if "#define CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE 1" in config:
+        raise ValueError(f"{role}: unexpected station power-saving mode")
     if "#define CONFIG_SPIRAM 1" in config:
         for option in ("SPIRAM_SPEED_80M", "SPIRAM_IGNORE_NOTFOUND", "SPIRAM_USE_CAPS_ALLOC"):
             if f"#define CONFIG_{option} 1" not in config:
