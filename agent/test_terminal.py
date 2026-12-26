@@ -1,10 +1,12 @@
 """Exercise the adapter against a local WSL PTY with no radio or paired device."""
 import asyncio
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
 import anyio
+from mcp.server.fastmcp.exceptions import ToolError
 import kali_bt as adapter
 
 
@@ -72,6 +74,13 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"output": "first late", "exit_code": 17})
         self.assertEqual((await adapter.kali_run("printf next"))["output"], "next")
 
+    async def test_tool_rejects_non_integer_timeout_before_execution(self):
+        await adapter.kali_connect()
+        for invalid in (True, False, "1", 1.0, 0, 46):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ToolError, "timeout"):
+                await adapter.app.call_tool("kali_run", {"command": "printf bad", "timeout": invalid})
+        self.assertEqual((await adapter.kali_run("printf ok", 1))["output"], "ok")
+
     async def test_command_limits_and_reconnect(self):
         await adapter.kali_connect()
         result = await adapter.kali_run("printf '%065536d' 0")
@@ -88,22 +97,64 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_disconnect_cancellation_does_not_release_lock_early(self):
+        p = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", "import time; time.sleep(2)",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        terminal = adapter.Terminal()
+        terminal.worker = p
+        try:
+            with patch.object(adapter, "terminal", terminal), patch.object(
+                    adapter, "CLOSE_TIMEOUT", 0.20):
+                request = asyncio.create_task(adapter.kali_disconnect())
+                while terminal.worker is p:
+                    await asyncio.sleep(0)
+                for _ in range(3):
+                    request.cancel()
+                    await asyncio.sleep(0.01)
+                    self.assertTrue(terminal.lock.locked())
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+                self.assertIsNotNone(p.returncode)
+                self.assertFalse(terminal.lock.locked())
+        finally:
+            if p.returncode is None:
+                p.kill()
+                await p.wait()
+
     async def test_exit_without_pipe_eof_does_not_hold_lock(self):
         terminal = adapter.Terminal()
+        # The worker exits first. Its short-lived child keeps both pipe
+        # writers open, without depending on real hardware or other services.
+        script = """
+import subprocess, sys
+child = subprocess.Popen(
+    [sys.executable, "-I", "-c", "import time; time.sleep(1.5)"],
+    stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+print("ready", flush=True)
+"""
         p = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-c", "pass", stdin=asyncio.subprocess.PIPE,
+            sys.executable, "-I", "-c", script, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        await p.wait()
-        # Simulate a writer inherited by a descendant after the worker exits.
-        p.stdout = asyncio.StreamReader()
+        self.assertEqual((await p.stdout.readline()).strip(), b"ready")
+        async with asyncio.timeout(1):
+            while p.returncode is None:
+                await asyncio.sleep(0.01)
+        self.assertFalse(p.stdout.at_eof() or p.stderr.at_eof())
         terminal.worker = p
+        start = time.monotonic()
         with patch.object(adapter, "CLOSE_TIMEOUT", 0.1):
             await asyncio.wait_for(terminal.close(), 1)
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(p.returncode, 0)
         self.assertFalse(terminal.connected())
 
     async def test_bad_startup_output_closes_the_worker(self):
         original = asyncio.create_subprocess_exec
         cases = [
+            ("""print('[SESSION3] {"phase":"Closing","end":"Failed","message":123}',file=sys.stderr)""",
+             "会话状态"),
             ("print('[SESSION3] {bad',file=sys.stderr)", "会话状态"),
             ("print('x'*70000,file=sys.stderr)", "会话状态"),
             ("""print('[SESSION3] {"phase":"Active","end":null}',file=sys.stderr)

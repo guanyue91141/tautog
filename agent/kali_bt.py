@@ -7,9 +7,11 @@ import shlex
 import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 import anyio
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 CLIENT = Path(__file__).with_name("bt-ssh.exe")
 MAX_OUTPUT = 65536
@@ -38,11 +40,16 @@ class Terminal:
         # session lock before propagating cancellation or allowing a new open.
         with anyio.CancelScope(shield=True):
             task = asyncio.create_task(self._reap(p))
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
+            cancelled = None
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    # Native asyncio cancellations can arrive more than once.
+                    cancelled = exc
+            task.result()
+            if cancelled is not None:
+                raise cancelled
 
     async def _reap(self, p):
         # EOF requests the same bounded shutdown used by a terminal client.
@@ -118,7 +125,9 @@ class Terminal:
                     raise ConnectionError(message.decode(errors="replace").strip())
                 if message.startswith(b"[SESSION3] "):
                     event = json.loads(message.split(b" ", 1)[1])
-                    if not isinstance(event, dict) or not isinstance(event.get("phase"), str):
+                    if (not isinstance(event, dict) or not isinstance(event.get("phase"), str)
+                            or not isinstance(event.get("message", ""), str)
+                            or (event.get("end") is not None and not isinstance(event["end"], str))):
                         raise ValueError
                     if event.get("end"):
                         raise ConnectionError(event.get("message") or "终端已断开")
@@ -192,7 +201,9 @@ async def kali_connect(pin: str = "") -> dict:
 
 
 @app.tool()
-async def kali_run(command: str, timeout: int = 20) -> dict:
+async def kali_run(
+    command: str, timeout: Annotated[int, Field(strict=True, ge=1, le=45)] = 20,
+) -> dict:
     """在已连接的 Kali 以当前账户运行单行非交互 Bash 命令。每次独立，返回合并输出和退出码。超时或输出超过 64 KiB 时断开。"""
     async with terminal.lock:
         try:
