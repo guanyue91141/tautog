@@ -1,6 +1,12 @@
 use crate::lifecycle::{End, Phase, SessionSupervisor};
 mod device;
 mod input;
+#[cfg(target_os = "linux")]
+#[path = "instance_linux.rs"]
+mod instance;
+#[cfg(windows)]
+#[path = "instance_windows.rs"]
+mod instance;
 mod session;
 pub(super) mod terminal;
 use crate::wireless::{self, Board};
@@ -1642,6 +1648,10 @@ impl eframe::App for App {
 }
 
 pub fn run() -> io::Result<()> {
+    // Keep ownership outside App: loading/resetting settings can replace App.
+    let Some(mut instance) = instance::Instance::acquire()? else {
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         #[cfg(target_os = "linux")]
         vsync: false,
@@ -1653,7 +1663,10 @@ pub fn run() -> io::Result<()> {
     eframe::run_native(
         "无线终端 · BT · PTY",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+        Box::new(|cc| {
+            instance.attach(cc)?;
+            Ok(Box::new(App::new(&cc.egui_ctx)))
+        }),
     )
     .map_err(|e| io::Error::other(e.to_string()))
 }
