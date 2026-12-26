@@ -125,12 +125,19 @@ class Terminal:
                     raise ConnectionError(message.decode(errors="replace").strip())
                 if message.startswith(b"[SESSION3] "):
                     event = json.loads(message.split(b" ", 1)[1])
-                    if (not isinstance(event, dict) or not isinstance(event.get("phase"), str)
-                            or not isinstance(event.get("message", ""), str)
-                            or (event.get("end") is not None and not isinstance(event["end"], str))):
+                    if (not isinstance(event, dict)
+                            or event.keys() != {"id", "phase", "end", "proxy", "message"}
+                            or type(event["id"]) is not int or not 0 <= event["id"] < 2**64
+                            or event["phase"] not in ("Connecting", "Authenticating", "Active", "Closing")
+                            or not isinstance(event["message"], str)
+                            or (event["proxy"] is not None and type(event["proxy"]) is not bool)):
                         raise ValueError
-                    if event.get("end"):
-                        raise ConnectionError(event.get("message") or "终端已断开")
+                    if event["phase"] == "Closing":
+                        if not isinstance(event["end"], str) or not event["end"]:
+                            raise ValueError
+                        raise ConnectionError(event["message"] or "终端已断开")
+                    if event["end"] is not None:
+                        raise ValueError
                     if event["phase"] == "Active":
                         return
         except ValueError as exc:

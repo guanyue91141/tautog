@@ -21,8 +21,8 @@ child, master = pty.fork()
 if child == 0:
     os.environ.update(PS1='', HISTFILE='/dev/null', TERM='xterm')
     os.execv('/bin/bash', ['bash', '--noprofile', '--norc', '-i'])
-print('[SESSION3] {"phase":"Connecting","end":null}', file=sys.stderr)
-print('[SESSION3] {"phase":"Active","end":null}', file=sys.stderr)
+print('[SESSION3] {"id":0,"phase":"Connecting","end":null,"proxy":null,"message":""}', file=sys.stderr)
+print('[SESSION3] {"id":0,"phase":"Active","end":null,"proxy":null,"message":""}', file=sys.stderr)
 while True:
     for fd in select.select([0, master], [], [])[0]:
         try:
@@ -153,16 +153,19 @@ print("ready", flush=True)
     async def test_bad_startup_output_closes_the_worker(self):
         original = asyncio.create_subprocess_exec
         cases = [
-            ("""print('[SESSION3] {"phase":"Closing","end":"Failed","message":123}',file=sys.stderr)""",
+            ("""print('[SESSION3] {"phase":"Active","end":null}',file=sys.stderr)""", "会话状态"),
+            ("""print('[SESSION3] {"id":0,"phase":"Closing","end":"Transport","proxy":null,"message":"连接中断"}',file=sys.stderr)""",
+             "连接中断"),
+            ("""print('[SESSION3] {"id":0,"phase":"Closing","end":"Transport","proxy":null,"message":123}',file=sys.stderr)""",
              "会话状态"),
             ("print('[SESSION3] {bad',file=sys.stderr)", "会话状态"),
             ("print('x'*70000,file=sys.stderr)", "会话状态"),
-            ("""print('[SESSION3] {"phase":"Active","end":null}',file=sys.stderr)
+            ("""print('[SESSION3] {"id":0,"phase":"Active","end":null,"proxy":null,"message":""}',file=sys.stderr)
 print('x'*70000)""", "登录输出"),
         ]
         for code, reason in cases:
             async def spawn(*args, **kwargs):
-                return await original(sys.executable, "-I", "-u", "-c",
+                return await original(sys.executable, "-I", "-X", "utf8", "-u", "-c",
                                       "import sys,time\n" + code + "\nsys.stdin.read()", **kwargs)
 
             with patch("asyncio.create_subprocess_exec", spawn), patch.object(

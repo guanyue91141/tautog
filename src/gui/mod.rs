@@ -97,7 +97,7 @@ fn setup(ctx: &Context) {
                 .unwrap_or_default(),
         )
     });
-    // Some Chinese fonts omit the ㉿ character used in Kali's default prompt.
+    // Some Chinese fonts omit the ㉿ character used in some shell prompts.
     for (i, path) in paths.iter().enumerate() {
         if i > 0 && *path == paths[0] {
             continue;
@@ -164,6 +164,7 @@ struct App {
     cfg: Config,
     info: device::Info,
     scan: Option<(Option<u64>, Scan)>,
+    load_error: Option<io::Error>,
     save_error: Option<String>,
     boards: Vec<Board>,
     usb_scan: Option<Receiver<io::Result<wireless::Scan>>>,
@@ -190,15 +191,28 @@ struct App {
 impl App {
     fn new(ctx: &Context) -> Self {
         setup(ctx);
-        let mut app = Self::from_config(Config::load());
-        app.init_mode(ctx);
-        app
+        Self::startup(ctx, Config::load())
+    }
+    fn startup(ctx: &Context, loaded: io::Result<Config>) -> Self {
+        match loaded {
+            Ok(cfg) => {
+                let mut app = Self::from_config(cfg);
+                app.init_mode(ctx);
+                app
+            }
+            Err(e) => {
+                let mut app = Self::from_config(Config::default());
+                app.load_error = Some(e);
+                app
+            }
+        }
     }
     fn from_config(cfg: Config) -> Self {
         Self {
             cfg,
             info: Default::default(),
             scan: None,
+            load_error: None,
             save_error: None,
             boards: Vec::new(),
             usb_scan: None,
@@ -1434,6 +1448,32 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Do not start discovery or auto-save until the user resolves a load failure.
+        if let Some(err) = &self.load_error {
+            let mut retry = false;
+            let mut reset = false;
+            CentralPanel::default().show(ctx, |ui| {
+                ui.heading("无法加载设置");
+                ui.label(err.to_string());
+                ui.label("请检查设置文件后重试，或关闭窗口保留文件。");
+                retry = ui.button("重新读取").clicked();
+                if err.kind() == io::ErrorKind::InvalidData {
+                    ui.label("重置将覆盖设置文件，清除设备选择和保存的配对码。");
+                    reset = ui.button("重置并继续").clicked();
+                }
+            });
+            if retry || reset {
+                let loaded = if reset {
+                    let cfg = Config::default();
+                    cfg.save().map(|()| cfg)
+                } else {
+                    Config::load()
+                };
+                *self = Self::startup(ctx, loaded);
+                ctx.request_repaint();
+            }
+            return;
+        }
         // Persist a unique auto-selection just like an explicit selection,
         // even when the user intends to connect through the stdio terminal.
         let selecting = self.selected_target().is_empty();
@@ -1622,6 +1662,12 @@ pub fn run() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unreadable_settings_block_discovery_and_session_startup() {
+        let app = App::startup(&Context::default(), Err(io::ErrorKind::InvalidData.into()));
+        assert!(app.load_error.is_some());
+        assert!(app.scan.is_none() && app.usb_scan.is_none() && app.job.is_none());
+    }
     fn fake_client() -> App {
         let mut app = App::from_config(Config::default());
         app.cfg.server = false;

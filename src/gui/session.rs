@@ -16,7 +16,7 @@ pub const SHELLS: [&str; 3] = ["CMD", "PowerShell", "Windows PowerShell（无配
 #[cfg(target_os = "linux")]
 pub const SHELLS: [&str; 3] = ["Bash", "Zsh", "Sh"];
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub wireless: bool,
     pub board: String,
@@ -32,7 +32,6 @@ pub struct Config {
     pub allow_proxy: bool,
     pub proxy_port: u16,
     pub fixed_code: String,
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     remembered: std::collections::BTreeMap<String, String>,
 }
 impl Default for Config {
@@ -86,21 +85,29 @@ impl Config {
             self.remembered.remove(&key);
         }
     }
-    pub fn load() -> Self {
-        let mut s: Self = config_file()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        s.channel = s.channel.clamp(1, 30);
-        s.chunk = s.chunk.clamp(1, 8);
-        s.timeout = s.timeout.clamp(3, 120);
-        s.connect = s.connect.clamp(5, 90);
-        s.shell = s.shell.min(2);
-        s.font = s.font.clamp(12, 22);
-        if s.proxy_port == 0 {
-            s.proxy_port = crate::PROXY_PORT;
+    pub fn load() -> io::Result<Self> {
+        let path = config_file().ok_or_else(|| io::Error::other("找不到用户配置目录"))?;
+        match fs::read(path) {
+            Ok(bytes) => Self::decode(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
         }
-        s
+    }
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        // Do not echo settings values (including saved codes) in GUI or MCP errors.
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "settings.json 格式或参数无效");
+        let cfg: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if !(1..=30).contains(&cfg.channel)
+            || !(1..=8).contains(&cfg.chunk)
+            || !(3..=120).contains(&cfg.timeout)
+            || !(5..=90).contains(&cfg.connect)
+            || cfg.shell >= SHELLS.len()
+            || !(12..=22).contains(&cfg.font)
+            || cfg.proxy_port == 0
+        {
+            return Err(invalid());
+        }
+        Ok(cfg)
     }
     pub fn save(&self) -> io::Result<()> {
         let path = config_file().ok_or_else(|| io::Error::other("找不到用户配置目录"))?;
@@ -170,9 +177,6 @@ impl Config {
             c.arg("--allow-proxy");
         } else if !self.server && self.proxy_enabled {
             c.args(["--socks", &self.proxy_port.to_string()]);
-        }
-        if !self.server {
-            c.arg("--exit-on-eof");
         }
         Ok(c)
     }
@@ -384,8 +388,50 @@ mod tests {
         assert!(saved.wireless && saved.board == c.board && saved.remembered.is_empty());
     }
     #[test]
+    fn worker_event_requires_explicit_optional_fields() {
+        let mut value = serde_json::json!({
+            "id": 1, "phase": "Active", "end": null, "proxy": null, "message": ""
+        });
+        assert!(serde_json::from_value::<Event>(value.clone()).is_ok());
+        for field in ["end", "proxy"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Event>(missing).is_err());
+        }
+        value["extra"] = true.into();
+        assert!(serde_json::from_value::<Event>(value).is_err());
+    }
+    #[test]
+    fn settings_require_exact_fields_and_valid_ranges() {
+        let complete = serde_json::to_value(Config::default()).unwrap();
+        let parse = |v: &serde_json::Value| Config::decode(&serde_json::to_vec(v).unwrap());
+        assert!(parse(&complete).unwrap().remembered.is_empty());
+        for field in complete.as_object().unwrap().keys() {
+            let mut v = complete.clone();
+            v.as_object_mut().unwrap().remove(field);
+            assert!(parse(&v).is_err(), "{field}");
+        }
+        for (field, bad) in [
+            ("extra", 1),
+            ("channel", 31),
+            ("chunk", 0),
+            ("timeout", 121),
+            ("connect", 4),
+            ("shell", 3),
+            ("font", 11),
+            ("proxy_port", 0),
+        ] {
+            let mut v = complete.clone();
+            v[field] = bad.into();
+            assert!(parse(&v).is_err(), "{field}");
+        }
+    }
+    #[test]
     fn saved_codes_are_per_device() {
-        let mut c: Config = serde_json::from_str(r#"{"mac":"aa:bb:cc:dd:ee:ff"}"#).unwrap();
+        let mut c = Config {
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            ..Default::default()
+        };
         assert!(c.fixed_code.is_empty() && c.saved_code().is_none());
         c.remember(Some("012345"));
         c.fixed_code = "065432".into();
@@ -411,12 +457,12 @@ mod tests {
         };
         let cmd = c.command().unwrap();
         assert_eq!(cmd.get_program(), env::current_exe().unwrap());
-        assert_eq!(cmd.get_args().count(), 8);
+        assert_eq!(cmd.get_args().count(), 7);
         c.proxy_enabled = true;
         c.proxy_port = 2080;
         let cmd = c.command().unwrap();
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(&args[7..], ["--socks", "2080", "--exit-on-eof"]);
+        assert_eq!(&args[7..], ["--socks", "2080"]);
         c.server = true;
         c.allow_proxy = true;
         let cmd = c.command().unwrap();

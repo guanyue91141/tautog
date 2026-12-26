@@ -55,10 +55,13 @@ impl End {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Event {
     pub id: u64,
     pub phase: Phase,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub end: Option<End>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub proxy: Option<bool>,
     pub message: String,
 }

@@ -60,6 +60,7 @@ impl Stats {
 }
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionStats {
     pub wire_tx: u64,
     pub wire_rx: u64,

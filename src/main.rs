@@ -73,7 +73,6 @@ fn run() -> io::Result<()> {
     };
     let mut socks_port: Option<u16> = None;
     let mut allow_proxy = false;
-    let mut exit_on_eof = false;
     let mut rest = args[7..].iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
@@ -89,7 +88,6 @@ fn run() -> io::Result<()> {
                 socks_port = Some(port);
             }
             "--allow-proxy" => allow_proxy = true,
-            "--exit-on-eof" => exit_on_eof = true,
             _ => return Err(io::Error::other(format!("未知参数：{flag}"))),
         }
     }
@@ -145,7 +143,7 @@ fn run() -> io::Result<()> {
         wait,
         socks_port,
         allow_proxy,
-        exit_on_eof: server || exit_on_eof,
+        exit_on_eof: server,
     };
     execute(runtime)
 }

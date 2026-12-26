@@ -145,7 +145,7 @@ pub fn scan(manual: bool) -> io::Result<Scan> {
                             "{} {} · {}",
                             board.role(),
                             board.serial,
-                            summary.as_deref().unwrap_or("未读取到诊断信息，需 V3 固件")
+                            summary.as_deref().unwrap_or("未读取到诊断信息")
                         ),
                     ));
                 }
@@ -996,7 +996,8 @@ pub mod tests {
     fn diagnostics_decode_little_endian_and_reject_bad_versions() {
         let mut data = [0; 64];
         assert!(diagnostic_summary(&data).is_none());
-        data[..5].copy_from_slice(b"0.3.2");
+        let version = env!("CARGO_PKG_VERSION").as_bytes();
+        data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
         data[20] = 3;
         data[24] = 9;

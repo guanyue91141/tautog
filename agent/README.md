@@ -10,7 +10,7 @@ Windows 主机通过本地 stdio 服务连接远端 Bash。服务名为 `tautog`
 ./agent/install.ps1
 ```
 
-安装程序使用与 `build.ps1` 相同的 Cargo 缓存，校验终端接口版本，安装到 `%LOCALAPPDATA%\tautog-mcp` 并注册 `tautog`。首次升级请执行一次安装脚本，脚本会迁移本机旧版默认注册。已有同路径注册会保留。用 `codex mcp get tautog` 检查。更新前先断开 MCP 终端，更新后重新加载该服务或新开宿主会话，让已启动的 Python 进程读取新脚本。
+安装程序使用与 `build.ps1` 相同的 Cargo 缓存，校验终端接口版本，安装到 `%LOCALAPPDATA%\tautog-mcp` 并注册 `tautog`。用 `codex mcp get tautog` 检查注册。后续执行 `./build.ps1` 会同步已安装的客户端和适配器，保留服务启用状态。更新前先断开 MCP 终端，更新后重新加载该服务或新开宿主会话，让已启动的 Python 进程读取新脚本。
 
 ## 使用
 
@@ -26,7 +26,7 @@ MCP 启动专用客户端会话，图形界面的服务端选项、服务端固�
 
 ## 接口与验证
 
-桌面版 `--terminal-version` 输出 `tautog-terminal-v1`。`--terminal` 读取用户的上位机设置，`--pin-stdin` 可选，指定时先从标准输入读 6 字节固定码。随后标准输入输出承载终端字节，标准错误输出 `[SESSION3]` 事件。收到 `Active` 后才发送终端输入，关闭输入管道会结束会话。
+桌面版 `--terminal-version` 输出 `tautog-terminal-v1`。`--terminal` 读取用户的上位机设置，`--pin-stdin` 可选，指定时先从标准输入读 6 字节固定码。随后标准输入输出承载终端字节，标准错误输出 `[SESSION3]` 事件。事件须包含 `id`、`phase`、`end`、`proxy` 和 `message` 五个字段。设置文件不符合当前格式时，先在图形界面处理设置错误，再重新连接。收到 `Active` 后才发送终端输入，关闭输入管道会结束会话。
 
 ```powershell
 $python = "$env:LOCALAPPDATA\tautog-mcp\venv\Scripts\python.exe"

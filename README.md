@@ -4,7 +4,7 @@
 
 适用于已获授权、现场允许无线通信的设备维护。例如，在实验台旁用 Windows 笔记本查看 Linux 工控机的日志，或从 Linux 电脑进入 Windows PowerShell 检查服务。被维护的电脑需要有人先启动程序并开启监听。
 
-[下载桌面版 0.3.3](https://github.com/guanyue91141/tautog/releases/tag/v0.3.3) · [使用说明](交付/使用说明.md) · [S2 烧录](S2-Mini-Bridge/README.md) · [源码构建](BUILD.md) · [测试结果](交付/测试报告.md)
+[MCP 终端](agent/README.md) · [使用说明](交付/使用说明.md) · [S2 烧录](S2-Mini-Bridge/README.md) · [源码构建](BUILD.md) · [测试结果](交付/测试报告.md)
 
 > [!WARNING]
 > 接入方拥有服务端当前用户的终端权限。请使用普通账户，完成维护后点 **停止服务**。只断开客户端时，服务端会继续监听。
@@ -42,7 +42,7 @@ flowchart LR
 
 ## 第一次连接
 
-1. 从[发布页](https://github.com/guanyue91141/tautog/releases/tag/v0.3.3)下载对应系统的单文件程序。Windows x64 直接运行 `tautog-windows-amd64.exe`。Linux / UOS amd64 在图形桌面执行 `chmod +x tautog-linux-amd64`，然后执行 `./tautog-linux-amd64`。
+1. 按[构建指南](BUILD.md)从同一提交生成两端程序，从 `交付/` 复制对应系统的文件。Windows x64 直接运行 `tautog-windows-amd64.exe`。Linux / UOS amd64 在图形桌面执行 `chmod +x tautog-linux-amd64`，然后执行 `./tautog-linux-amd64`。
 2. 在两端右上角选择同一种模式。蓝牙模式先完成系统配对再点 **刷新**。无线模式先[编译并烧录成对固件](S2-Mini-Bridge/README.md)，再接入板卡。
 3. **被维护电脑**选择服务端、设备和 Shell。蓝牙模式设置 6 位固定码。点 **开始监听**。
 4. **运维电脑**选择客户端和设备。蓝牙模式输入相同固定码。点 **连接终端**，输入 `whoami` 确认当前账户。
