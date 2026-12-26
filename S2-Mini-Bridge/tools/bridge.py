@@ -457,12 +457,19 @@ def main():
     if not 0 <= args.index < len(devices):
         raise OSError("Device not found. Run list first.")
     result = None
-    dev = Device(devices[args.index])
+    try:
+        dev = Device(devices[args.index])
+    except OSError as exc:
+        if exc.errno == errno.EBUSY or getattr(exc, "winerror", None) == 32:
+            raise OSError("USB interface is busy. Close the other application and retry.") from exc
+        raise
     try:
         status = dev.request(0xc1, 0x30, length=26)
         version, role, link, busy = status[:4]
         if version != 3:
             raise ValueError("Unsupported firmware")
+        if max(role, link, busy) > 1:
+            raise ValueError("Invalid wireless bridge status")
         if args.cmd in ("status", "diag", "perf"):
             print("AP" if role else "Station", status[4:10].hex().upper(),
                   "TCP:", bool(link), "In use:", bool(busy))

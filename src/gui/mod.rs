@@ -315,19 +315,12 @@ impl App {
                 self.scan_usb(ctx, true);
                 return;
             }
-            self.next_scan = Instant::now()
-                + Duration::from_secs(
-                    if self.supervisor.recovering() || self.pending_wireless_start {
-                        1
-                    } else {
-                        2
-                    },
-                );
             let (boards, diagnostics, partial, error) = match result {
                 Ok(scan) => (scan.boards, scan.diagnostics, scan.partial_error, None),
                 Err(e) => (Vec::new(), Vec::new(), None, Some(e)),
             };
             let prev_ready = self.info.ready;
+            let was_busy = self.board().is_some_and(|b| b.busy);
             let changed = self.boards != boards || self.info.local.is_empty();
             self.boards = boards;
             // Discovery may suggest an initial target, never replace one.
@@ -377,16 +370,23 @@ impl App {
                 if self.status != msg {
                     self.note(msg, true);
                 }
-            } else if recovered
-                || self.refresh_mode == Refresh::Manual
-                || (changed && (!self.error || self.supervisor.recovering() || prev_ready != ready))
-                || self.pending_wireless_start
+            } else if !self.pending_wireless_start
+                && (recovered
+                    || self.refresh_mode == Refresh::Manual
+                    || (changed
+                        && (!self.error
+                            || self.supervisor.recovering()
+                            || prev_ready != ready
+                            || was_busy != self.board().is_some_and(|b| b.busy))))
             {
                 self.update_board_status();
             }
             self.info.ready = ready;
             for (serial, line) in diagnostics {
-                if serial.eq_ignore_ascii_case(&self.cfg.board) && self.board().is_some() {
+                if !self.pending_wireless_start
+                    && serial.eq_ignore_ascii_case(&self.cfg.board)
+                    && self.board().is_some()
+                {
                     self.note(line, false);
                 } else {
                     self.log_line(&line);
@@ -397,7 +397,7 @@ impl App {
                 if self.board().is_none() {
                     self.note("原板卡已移除，已取消启动，请重新选择板卡", true);
                 } else if self.board().is_some_and(|b| b.busy) {
-                    self.note("板卡正在使用，已取消启动，请等上个会话结束后重试", false);
+                    self.note("板卡正在使用，已取消启动，请等上个会话结束后重试", true);
                 } else if self.cfg.server && self.board().is_some_and(|b| !b.up) {
                     self.wait_board();
                     self.note("等待无线链路建立后开始监听", false);
@@ -413,6 +413,9 @@ impl App {
             {
                 self.launch(ctx);
             }
+            // Schedule from the resulting state, after a queued start resolves.
+            self.next_scan = Instant::now()
+                + Duration::from_secs(if self.supervisor.recovering() { 1 } else { 2 });
         }
         if self.next_scan <= Instant::now()
             && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
@@ -1970,8 +1973,9 @@ mod tests {
             app.cfg.board = board.serial.clone();
             app.pending_wireless_start = true;
             let ctx = Context::default();
-            for busy in [true, false] {
+            for (busy, up) in [(true, true), (false, false), (false, true)] {
                 board.busy = busy;
+                board.up = up;
                 let (tx, rx) = mpsc::channel();
                 app.usb_scan = Some(rx);
                 tx.send(Ok(wireless::Scan {
@@ -1981,10 +1985,14 @@ mod tests {
                 }))
                 .unwrap();
                 app.poll_usb(&ctx);
-                assert!(app.idle() && !app.error);
-                assert_eq!(app.info.ready, !busy);
+                assert!(app.idle());
+                assert_eq!(app.error, busy);
+                assert_eq!(app.info.ready, up && !busy);
                 if busy {
                     assert!(app.status.contains("正在使用") && app.status.contains("取消启动"));
+                    assert_eq!(app.log.iter().filter(|m| m.contains("正在使用")).count(), 1);
+                } else if !up {
+                    assert!(app.status.contains("等待另一块"));
                 } else {
                     assert!(app.status.contains("已就绪"));
                 }

@@ -140,6 +140,29 @@ class Protocol(unittest.TestCase):
                 bridge.main()
                 output.assert_called_once()
 
+    def test_open_busy_and_invalid_status(self):
+        sharing = OSError()
+        sharing.winerror = 32
+        with patch.object(bridge, "paths", return_value=["mock"]), patch(
+                "sys.argv", ["bridge", "recv"]):
+            for error in (OSError(bridge.errno.EBUSY, "busy"), sharing):
+                with patch.object(bridge, "Device", side_effect=error):
+                    with self.assertRaisesRegex(OSError, "USB interface is busy"):
+                        bridge.main()
+            with patch.object(bridge, "Device", side_effect=PermissionError()):
+                with self.assertRaises(PermissionError):
+                    bridge.main()
+            for index in (1, 2, 3):
+                status = bytearray([3, 0, 1, 0]) + bytes(22)
+                status[index] = 2
+                dev = Mock()
+                dev.request.return_value = bytes(status)
+                with patch.object(bridge, "Device", return_value=dev):
+                    with self.assertRaisesRegex(ValueError, "Invalid wireless bridge status"):
+                        bridge.main()
+                dev.claim.assert_not_called()
+                dev.close.assert_called_once()
+
     def test_busy_bridge_does_not_assume_owner(self):
         dev = Mock()
         dev.request.return_value = bytes([3, 0, 1, 1]) + bytes(22)
