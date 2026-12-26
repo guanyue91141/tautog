@@ -52,7 +52,7 @@ async def check(live=False, ask_pin=False):
                     (list(settings.values()), "settings.json"),
                     (settings, "蓝牙设备"),
                     (dict(settings, mac="01:23:45:67:89:AB"), "六位固定码"),
-                    (dict(settings, wireless=True, board="invalid"), "无线板卡"),
+                    (dict(settings, wireless=True, board="invalid"), "settings.json"),
                 ]:
                     cfg.write_text(json.dumps(config), encoding="utf-8")
                     await call("connect", error=expected)

@@ -72,6 +72,9 @@ fn decode_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     }
     serde_json::from_slice(bytes).ok()
 }
+fn valid_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit())
+}
 impl Config {
     pub fn saved_code(&self) -> Option<&str> {
         if self.wireless {
@@ -111,16 +114,36 @@ impl Config {
             || cfg.shell >= SHELLS.len()
             || !(12..=22).contains(&cfg.font)
             || cfg.proxy_port == 0
+            || (!cfg.board.is_empty() && !crate::wireless::valid_serial(&cfg.board))
+            || (!cfg.mac.is_empty() && crate::address(cfg.mac.trim()).is_none())
+            || (!cfg.fixed_code.is_empty() && !valid_code(&cfg.fixed_code))
+            || cfg.remembered.iter().any(|(mac, code)| {
+                crate::address(mac).is_none()
+                    || mac != &mac.to_ascii_uppercase()
+                    || !valid_code(code)
+            })
         {
             return Err(invalid());
         }
         Ok(cfg)
     }
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        // Editing a target invalidates the saved choice immediately. Keep
+        // incomplete text in the form only, even if another option is saved.
+        let mut saved = self.clone();
+        if crate::address(saved.mac.trim()).is_none() {
+            saved.mac.clear();
+        }
+        if !valid_code(&saved.fixed_code) {
+            saved.fixed_code.clear();
+        }
+        Ok(serde_json::to_vec_pretty(&saved)?)
+    }
     pub fn save(&self) -> io::Result<()> {
         let path = config_file().ok_or_else(|| io::Error::other("找不到用户配置目录"))?;
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        let data = serde_json::to_vec_pretty(self)?;
+        let data = self.encode()?;
         let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
         let mut options = fs::OpenOptions::new();
         #[cfg(unix)]
@@ -238,7 +261,7 @@ impl Session {
     }
 
     pub fn start(id: u64, cfg: &Config, pin: &str, ctx: &egui::Context) -> io::Result<Self> {
-        if !cfg.wireless && (pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit())) {
+        if !cfg.wireless && !valid_code(pin) {
             return Err(io::Error::other("请输入 6 位数字配对码"));
         }
         let mut command = cfg.command()?;
@@ -440,6 +463,31 @@ mod tests {
             let mut v = complete.clone();
             v[field] = bad.into();
             assert!(parse(&v).is_err(), "{field}");
+        }
+    }
+    #[test]
+    fn draft_fields_stay_in_the_form_and_invalid_saved_targets_are_rejected() {
+        let draft = Config {
+            mac: "11:22:".into(),
+            fixed_code: "12".into(),
+            ..Default::default()
+        };
+        let saved = Config::decode(&draft.encode().unwrap()).unwrap();
+        assert!(saved.mac.is_empty() && saved.fixed_code.is_empty());
+        assert_eq!(draft.mac, "11:22:");
+        for (field, bad) in [
+            ("mac", serde_json::json!("11:22:")),
+            ("fixed_code", serde_json::json!("12")),
+            ("board", serde_json::json!("zzzzzzzzzzzz")),
+            (
+                "remembered",
+                serde_json::json!({"11:22:33:44:55:66":"abcdef"}),
+            ),
+            ("remembered", serde_json::json!({"bad":"001234"})),
+        ] {
+            let mut value = serde_json::to_value(&saved).unwrap();
+            value[field] = bad;
+            assert!(Config::decode(&serde_json::to_vec(&value).unwrap()).is_err());
         }
     }
     #[test]

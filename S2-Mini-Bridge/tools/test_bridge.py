@@ -90,6 +90,15 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.diagnostics(dev)
 
+    def test_version_mismatch_never_claims(self):
+        dev = object.__new__(bridge.Device)
+        dev.request = Mock(return_value=struct.pack("<16s12I", b"9.9.9", *([0] * 12)))
+        dev.command = Mock()
+        with self.assertRaisesRegex(ValueError, "Expected firmware"):
+            dev.claim(bytes(16))
+        dev.request.assert_called_once_with(0xc1, 0x34, length=64)
+        dev.command.assert_not_called()
+
     def test_initiator_requires_matching_done_even_if_tcp_ended(self):
         dev = object.__new__(bridge.Device)
         dev.write = Mock()
@@ -203,6 +212,7 @@ class Protocol(unittest.TestCase):
                 dev = object.__new__(bridge.Device)
                 dev.fd = dev.usb = None
                 dev.command = Mock()
+                dev.request = Mock(return_value=bridge.FIRMWARE.ljust(64, b"\0"))
                 dev.state = Mock(side_effect=[2, 5])
                 dev.write = Mock()
                 data = bytes(8228) if prefix is None else bytes(prefix) + marker + b"tail"
@@ -235,6 +245,8 @@ class Protocol(unittest.TestCase):
 
         def fake_request(kind, op, value=0, length=0):
             seen.append((kind, op, value, length))
+            if op == 0x34:
+                return bridge.FIRMWARE.ljust(64, b"\0")
             if op == 0x37:
                 return gen + dev._owner[16:] + bytes([5 if seen[-2][1]==0x35 else 2, 0])
             return b""
@@ -243,7 +255,7 @@ class Protocol(unittest.TestCase):
         dev.claim(gen)
         dev.write.assert_called_once_with(b"S3TX" + dev._owner)
         dev.release()
-        self.assertEqual(seen[0], (0x41, 0x31, 3, 32))
+        self.assertEqual(seen[:2], [(0xc1, 0x34, 0, 64), (0x41, 0x31, 3, 32)])
         self.assertEqual(seen[-1], (0x41, 0x33, 0, 32))
         with self.assertRaises(OSError):
             dev.claim(b"\xff" * 16)

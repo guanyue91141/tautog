@@ -100,16 +100,27 @@ pub struct Scan {
     pub diagnostics: Vec<(String, String)>,
 }
 
-#[cfg(any(feature = "gui", test))]
-fn diagnostic_summary(data: &[u8; 64]) -> Option<String> {
-    let end = data[..16].iter().position(|&b| b == 0)?;
-    let version = std::str::from_utf8(&data[..end]).ok()?;
-    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return None;
+const FIRMWARE: &str = env!("CARGO_PKG_VERSION");
+
+fn read_diagnostics(dev: &dyn Usb) -> io::Result<[u8; 64]> {
+    let mut data = [0; 64];
+    dev.control_exact(0x34, 0, &mut data)?;
+    let end = data[..16].iter().position(|&b| b == 0).unwrap_or(16);
+    if data[..end] != *FIRMWARE.as_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("固件版本不匹配，请将两块板烧录为 {FIRMWARE}"),
+        ));
     }
+    Ok(data)
+}
+
+#[cfg(any(feature = "gui", test))]
+fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
+    let data = read_diagnostics(dev)?;
     let count = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-    Some(format!(
-        "固件 {version} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，DMA 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，原因 {}，STA RSSI {}，会话 {}",
+    Ok(format!(
+        "固件 {FIRMWARE} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，DMA 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，原因 {}，STA RSSI {}，会话 {}",
         count(16),
         count(20),
         count(24),
@@ -134,19 +145,10 @@ pub fn scan(manual: bool) -> io::Result<Scan> {
         match item {
             Ok((board, dev)) => {
                 if manual {
-                    let mut data = [0; 64];
-                    let summary = match dev.control(0x34, 0, &mut data) {
-                        Ok(64) => diagnostic_summary(&data),
-                        _ => None,
-                    };
+                    let summary = diagnostic_summary(&dev).unwrap_or_else(|e| e.to_string());
                     diagnostics.push((
                         board.serial.clone(),
-                        format!(
-                            "{} {} · {}",
-                            board.role(),
-                            board.serial,
-                            summary.as_deref().unwrap_or("未读取到诊断信息")
-                        ),
+                        format!("{} {} · {summary}", board.role(), board.serial),
                     ));
                 }
                 found.push(board);
@@ -323,6 +325,8 @@ impl Link {
                 "等待无线链路就绪或上次会话释放",
             ));
         }
+        check()?;
+        read_diagnostics(dev.as_ref())?;
         let mut token = [0u8; 32];
         token[..16].copy_from_slice(&board.generation);
         rand::rngs::OsRng.fill_bytes(&mut token[16..]);
@@ -494,6 +498,7 @@ pub mod tests {
                     data[4..10].copy_from_slice(&[0, 1, 2, 3, 4, 255]);
                     data[10..].fill(7);
                 }
+                0x34 => data[..FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes()),
                 0x31 => {
                     assert!(matches!(owner, 1 | 2));
                     assert_eq!(&data[..16], &[7; 16]);
@@ -567,6 +572,8 @@ pub mod tests {
                 if op == 0x30 {
                     data[..4].copy_from_slice(&[3, 1, 1, 0]);
                     data[4..].fill(7);
+                } else if op == 0x34 {
+                    data[..FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes());
                 }
                 Ok(data.len())
             }
@@ -577,7 +584,11 @@ pub mod tests {
                 unreachable!()
             }
         }
-        for (stop, expected) in [(0x30, vec![0x30]), (0x31, vec![0x30, 0x31, 0x33])] {
+        for (stop, expected) in [
+            (0x30, vec![0x30]),
+            (0x34, vec![0x30, 0x34]),
+            (0x31, vec![0x30, 0x34, 0x31, 0x33]),
+        ] {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let dev = Probe(calls.clone());
             let board = Board::status(&dev).unwrap();
@@ -856,6 +867,9 @@ pub mod tests {
         impl Usb for Probe {
             fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
                 self.1.lock().unwrap().push(op);
+                if op == 0x34 {
+                    data[..FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes());
+                }
                 Ok(data.len() - usize::from(op == self.0))
             }
             fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
@@ -922,6 +936,7 @@ pub mod tests {
         }
         for (op, n) in [
             (0x30, 26),
+            (0x34, 64),
             (0x31, 32),
             (0x32, 32),
             (0x35, 32),
@@ -994,8 +1009,22 @@ pub mod tests {
     }
     #[test]
     fn diagnostics_decode_little_endian_and_reject_bad_versions() {
+        struct Diagnostic([u8; 64]);
+        impl Usb for Diagnostic {
+            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(op, 0x34, "must reject before claiming a session");
+                data.copy_from_slice(&self.0);
+                Ok(data.len())
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
         let mut data = [0; 64];
-        assert!(diagnostic_summary(&data).is_none());
+        assert!(diagnostic_summary(&Diagnostic(data)).is_err());
         let version = env!("CARGO_PKG_VERSION").as_bytes();
         data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
@@ -1003,12 +1032,21 @@ pub mod tests {
         data[24] = 9;
         data[28] = 4;
         assert!(
-            diagnostic_summary(&data)
+            diagnostic_summary(&Diagnostic(data))
                 .unwrap()
                 .contains("建链 257 次，心跳过期 3 次，USB 满 9 次，TCP 等待 4 次")
         );
-        data[0] = 10;
-        assert!(diagnostic_summary(&data).is_none());
+        data[0] = if data[0] == b'9' { b'8' } else { b'9' };
+        assert!(diagnostic_summary(&Diagnostic(data)).is_err());
+        let board = Board {
+            serial: "001122334455".into(),
+            ap: true,
+            up: true,
+            busy: false,
+            generation: [7; 16],
+        };
+        let result = Link::claim(Box::new(Diagnostic(data)), board, 3, false, || Ok(()));
+        assert!(matches!(result, Err(e) if e.kind()==io::ErrorKind::InvalidData));
     }
     #[cfg(feature = "gui")]
     pub fn test_board() -> Board {

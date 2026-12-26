@@ -20,6 +20,7 @@ import uuid
 if os.name == "posix":
     import fcntl
 
+FIRMWARE = b"0.3.3"
 GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
 P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
 HEADER = struct.Struct("<4sI32s")
@@ -201,6 +202,7 @@ class Device:
     def claim(self, generation, initiator=True):
         if len(generation) != 16:
             raise ValueError("Expected V3 generation")
+        read_diagnostics(self)
         self._owner = generation + secrets.token_bytes(16)
         try:
             self.command(0x31, 3 if initiator else 4)
@@ -404,16 +406,20 @@ def receive(dev):
     return payload
 
 
-def diagnostics(dev):
+def read_diagnostics(dev):
     data = dev.request(0xc1, 0x34, length=64)
     if len(data) != 64:
         raise ValueError("Incomplete diagnostics")
-    raw, links, expired, full, wait = struct.unpack("<16s4I", data[:32])
-    version, end, _ = raw.partition(b"\0")
-    if not end or not version or any(c not in b"0123456789." for c in version):
-        raise ValueError("Invalid firmware version")
+    if data[:16].partition(b"\0")[0] != FIRMWARE:
+        raise ValueError("Expected firmware " + FIRMWARE.decode("ascii"))
+    return data
+
+
+def diagnostics(dev):
+    data = read_diagnostics(dev)
+    links, expired, full, wait = struct.unpack("<4I", data[16:32])
     return ("firmware=%s links=%d expired=%d usb_full=%d tcp_wait=%d" %
-            (version.decode("ascii"), links, expired, full, wait) +
+            (FIRMWARE.decode("ascii"), links, expired, full, wait) +
             " peak=%d dma=%d tx=%d rx=%d wifi_lost=%d reason=%d rssi=%d sessions=%d" %
             struct.unpack("<6IiI", data[32:]))
 
@@ -478,6 +484,7 @@ def main():
             if args.cmd == "diag":
                 print(diagnostics(dev))
             elif args.cmd == "perf":
+                read_diagnostics(dev)
                 print(performance(dev))
         elif busy:
             raise OSError("Wireless bridge is busy. Wait for the current session to finish and retry.")

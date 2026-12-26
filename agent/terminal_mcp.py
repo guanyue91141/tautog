@@ -16,6 +16,10 @@ from pydantic import Field
 CLIENT = Path(__file__).with_name("bt-ssh.exe")
 MAX_OUTPUT = 65536
 CLOSE_TIMEOUT = 3.5
+END_REASONS = (
+    "Stopped", "Peer", "Shell", "Missing", "Transport", "Timeout", "Authentication",
+    "Permission", "Protocol", "ShellFailed", "Configuration", "Worker",
+)
 
 
 def event_object(pairs):
@@ -139,7 +143,7 @@ class Terminal:
                             or (event["proxy"] is not None and type(event["proxy"]) is not bool)):
                         raise ValueError
                     if event["phase"] == "Closing":
-                        if not isinstance(event["end"], str) or not event["end"]:
+                        if event["end"] not in END_REASONS:
                             raise ValueError
                         raise ConnectionError(event["message"] or "终端已断开")
                     if event["end"] is not None:

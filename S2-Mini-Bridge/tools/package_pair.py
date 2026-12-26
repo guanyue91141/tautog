@@ -4,7 +4,7 @@ import hashlib
 import re
 import struct
 import zipfile
-from bridge import GUID
+from bridge import FIRMWARE, GUID
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -44,7 +44,7 @@ def validate(role, secrets):
     assert header == (0x50aa, 0, 0, 0x10000, 0x300000)
     app = parts["firmware"]
     assert len(app) < 0x300000
-    assert app[48:80].rstrip(b"\0") == b"0.3.3"
+    assert app[48:80].rstrip(b"\0") == FIRMWARE
     assert all(s in app for s in secrets)
     assert bytes.fromhex("1201100200000040f003b152000201020301") in app
     assert bytes.fromhex("050f2100011c100500") in app
@@ -84,7 +84,7 @@ def main():
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()
-    path = DIST / "S2-Mini-Bridge-pair-0.3.3.zip"
+    path = DIST / f"S2-Mini-Bridge-pair-{FIRMWARE.decode('ascii')}.zip"
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)
