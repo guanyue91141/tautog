@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import anyio
 from mcp.server.fastmcp.exceptions import ToolError
-import kali_bt as adapter
+import terminal_mcp as adapter
 
 
 # Only the transport boundary is replaced. A real Bash owns the PTY. It has
@@ -53,47 +53,47 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_terminal_roundtrip(self):
         for pin in ("", "001234"):
-            self.assertTrue((await adapter.kali_connect(pin))["connected"])
+            self.assertTrue((await adapter.terminal_connect(pin))["connected"])
             with self.assertRaises(ValueError):
-                await adapter.kali_connect()
-            result = await adapter.kali_run("printf '中文 '; printf 'stderr' >&2; exit 7")
+                await adapter.terminal_connect()
+            result = await adapter.terminal_run("printf '中文 '; printf 'stderr' >&2; exit 7")
             self.assertEqual(result, {"output": "中文 stderr", "exit_code": 7})
-            self.assertEqual((await adapter.kali_run("printf ok"))["output"], "ok")
+            self.assertEqual((await adapter.terminal_run("printf ok"))["output"], "ok")
             with self.assertRaises(ValueError):
-                await adapter.kali_run("first\nsecond")
+                await adapter.terminal_run("first\nsecond")
             worker = adapter.terminal.worker
-            self.assertFalse((await adapter.kali_disconnect())["connected"])
+            self.assertFalse((await adapter.terminal_disconnect())["connected"])
             self.assertEqual(worker.returncode, 0)
         self.assertEqual(self.calls, [("--terminal",), ("--terminal", "--pin-stdin")])
 
     async def test_background_output_belongs_to_its_command(self):
-        await adapter.kali_connect()
-        result = await adapter.kali_run(
+        await adapter.terminal_connect()
+        result = await adapter.terminal_run(
             "(sleep 0.15; printf ' late' >&2) & printf first; exit 17"
         )
         self.assertEqual(result, {"output": "first late", "exit_code": 17})
-        self.assertEqual((await adapter.kali_run("printf next"))["output"], "next")
+        self.assertEqual((await adapter.terminal_run("printf next"))["output"], "next")
 
     async def test_tool_rejects_non_integer_timeout_before_execution(self):
-        await adapter.kali_connect()
+        await adapter.terminal_connect()
         for invalid in (True, False, "1", 1.0, 0, 46):
             with self.subTest(value=invalid), self.assertRaisesRegex(ToolError, "timeout"):
-                await adapter.app.call_tool("kali_run", {"command": "printf bad", "timeout": invalid})
-        self.assertEqual((await adapter.kali_run("printf ok", 1))["output"], "ok")
+                await adapter.app.call_tool("terminal_run", {"command": "printf bad", "timeout": invalid})
+        self.assertEqual((await adapter.terminal_run("printf ok", 1))["output"], "ok")
 
     async def test_command_limits_and_reconnect(self):
-        await adapter.kali_connect()
-        result = await adapter.kali_run("printf '%065536d' 0")
+        await adapter.terminal_connect()
+        result = await adapter.terminal_run("printf '%065536d' 0")
         self.assertEqual(result["output"], "0" * 65536)
         with self.assertRaisesRegex(ConnectionError, "64 KiB"):
-            await adapter.kali_run("printf '%065537d' 0")
-        self.assertFalse((await adapter.kali_status())["connected"])
-        await adapter.kali_connect()
+            await adapter.terminal_run("printf '%065537d' 0")
+        self.assertFalse((await adapter.terminal_status())["connected"])
+        await adapter.terminal_connect()
         with self.assertRaisesRegex(ConnectionError, "超时"):
-            await adapter.kali_run("sleep 2; printf late", timeout=1)
-        self.assertFalse((await adapter.kali_status())["connected"])
-        await adapter.kali_connect()
-        self.assertEqual((await adapter.kali_run("printf clean"))["output"], "clean")
+            await adapter.terminal_run("sleep 2; printf late", timeout=1)
+        self.assertFalse((await adapter.terminal_status())["connected"])
+        await adapter.terminal_connect()
+        self.assertEqual((await adapter.terminal_run("printf clean"))["output"], "clean")
 
 
 class CancellationTests(unittest.IsolatedAsyncioTestCase):
@@ -107,7 +107,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(adapter, "terminal", terminal), patch.object(
                     adapter, "CLOSE_TIMEOUT", 0.20):
-                request = asyncio.create_task(adapter.kali_disconnect())
+                request = asyncio.create_task(adapter.terminal_disconnect())
                 while terminal.worker is p:
                     await asyncio.sleep(0)
                 for _ in range(3):
@@ -168,7 +168,7 @@ print('x'*70000)""", "登录输出"),
             with patch("asyncio.create_subprocess_exec", spawn), patch.object(
                     adapter, "terminal", adapter.Terminal()):
                 with self.assertRaisesRegex(ConnectionError, reason):
-                    await adapter.kali_connect()
+                    await adapter.terminal_connect()
                 self.assertFalse(adapter.terminal.connected())
 
     async def test_cancel_connect_reaps_worker_that_ignores_eof(self):

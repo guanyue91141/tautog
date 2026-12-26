@@ -17,18 +17,19 @@ async def check(live=False, ask_pin=False):
         local = os.environ["LOCALAPPDATA"] if live else tmp
         params = StdioServerParameters(
             command=str(root / "venv/Scripts/python.exe"),
-            args=["-I", str(root / "kali_bt.py")],
+            args=["-I", str(root / "terminal_mcp.py")],
             env={"LOCALAPPDATA": local, "PYTHONUTF8": "1"},
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
-            await client.initialize()
+            info = await client.initialize()
+            assert info.serverInfo.name == "tautog", info.serverInfo.name
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"kali_connect", "kali_status", "kali_run", "kali_disconnect"}
-            schema = tools["kali_connect"].inputSchema
+            assert set(tools) == {"terminal_connect", "terminal_status", "terminal_run", "terminal_disconnect"}
+            schema = tools["terminal_connect"].inputSchema
             assert list(schema["properties"]) == ["pin"] and not schema.get("required")
 
             async def call(name, error=None, **args):
-                reply = await client.call_tool("kali_" + name, args)
+                reply = await client.call_tool("terminal_" + name, args)
                 text = reply.content[0].text
                 if error:
                     assert reply.isError and error in text, text

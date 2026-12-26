@@ -138,7 +138,7 @@ class Terminal:
 
     async def execute(self, command, timeout):
         if not self.connected():
-            raise ConnectionError("未连接，请先调用 kali_connect")
+            raise ConnectionError("未连接，请先调用 terminal_connect")
         if type(timeout) is not int or not 1 <= timeout <= 45:
             raise ValueError("超时范围为 1 到 45 秒")
         if not command.strip() or any(ord(c) < 32 or ord(c) == 127 for c in command):
@@ -177,18 +177,18 @@ async def lifespan(_):
         await terminal.close()
 
 
-app = FastMCP("kali-bt", lifespan=lifespan, log_level="WARNING")
+app = FastMCP("tautog", lifespan=lifespan, log_level="WARNING")
 
 
 @app.tool()
-async def kali_status() -> dict:
+async def terminal_status() -> dict:
     """查看当前 MCP 终端会话是否已连接。"""
     async with terminal.lock:
         return {"connected": terminal.connected()}
 
 
 @app.tool()
-async def kali_connect(pin: str = "") -> dict:
+async def terminal_connect(pin: str = "") -> dict:
     """按上位机已保存的设备设置连接远端 Bash。通常无需参数。仅未记住固定码时传入六位 pin，保留前导零。"""
     async with terminal.lock:
         try:
@@ -196,15 +196,15 @@ async def kali_connect(pin: str = "") -> dict:
         except asyncio.LimitOverrunError as e:
             raise ConnectionError("远端登录输出超过 64 KiB，连接已关闭") from e
         except (TimeoutError, asyncio.IncompleteReadError) as e:
-            raise ConnectionError("终端未就绪，请检查 Kali 端是否选择 Bash 并开启监听") from e
+            raise ConnectionError("终端未就绪，请检查服务端是否选择 Bash 并开启监听") from e
         return {"connected": True}
 
 
 @app.tool()
-async def kali_run(
+async def terminal_run(
     command: str, timeout: Annotated[int, Field(strict=True, ge=1, le=45)] = 20,
 ) -> dict:
-    """在已连接的 Kali 以当前账户运行单行非交互 Bash 命令。每次独立，返回合并输出和退出码。超时或输出超过 64 KiB 时断开。"""
+    """在远端终端以当前账户运行单行非交互 Bash 命令。每次独立，返回合并输出和退出码。超时或输出超过 64 KiB 时断开。"""
     async with terminal.lock:
         try:
             return await terminal.execute(command, timeout)
@@ -213,11 +213,11 @@ async def kali_run(
         except asyncio.LimitOverrunError as e:
             raise ConnectionError("输出超过 64 KiB，连接已关闭") from e
         except asyncio.IncompleteReadError as e:
-            raise ConnectionError("Kali 终端已断开") from e
+            raise ConnectionError("远端终端已断开") from e
 
 
 @app.tool()
-async def kali_disconnect() -> dict:
+async def terminal_disconnect() -> dict:
     """关闭当前终端会话。下次连接时重新读取上位机的设置。"""
     async with terminal.lock:
         await terminal.close()
