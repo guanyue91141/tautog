@@ -53,7 +53,11 @@ typedef unsigned fd_set;
 struct timeval { int tv_usec; };
 static unsigned delays, writes, reads, polls, usb_in, space, mode;
 #define vTaskDelay(n) (delays+=(n))
-#define tud_printer_read_available() usb_in
+void schedule_wake(void);
+static unsigned tud_printer_read_available(void){
+    if (mode==3) schedule_wake();
+    return usb_in;
+}
 #define tud_printer_write_available() space
 static int mock_write(int fd, uint64_t *v, unsigned n){
     assert(fd==3 && *v==1 && n==8); writes++; return 8;
@@ -80,21 +84,25 @@ static int mock_select(int n, fd_set *rd, fd_set *wr, void *err, struct timeval 
 """
 test = r"""
 int main(void){
-    schedule_wait(7,true,false,true,false);
+    assert(schedule_wait(7,true,false,true,false));
     assert(delays==1);
     schedule_start();
     schedule_wake();
     usb_in=1;
-    schedule_wait(7,true,false,true,false);
+    assert(!schedule_wait(7,true,false,true,false));
     usb_in=0; space=1;
-    schedule_wait(7,false,true,false,true);
+    assert(!schedule_wait(7,false,true,false,true));
     assert(!polls && !writes);
     space=0; mode=1;
-    schedule_wait(7,false,true,false,true);
+    assert(!schedule_wait(7,false,true,false,true));
     assert(polls==1 && writes==1 && reads==1);
-    mode=0; schedule_wait(7,true,false,true,false);
-    mode=2; schedule_wait(7,true,false,true,false);
-    assert(polls==3 && delays==2 && reads==1 && !armed);
+    mode=3; usb_in=1;
+    assert(!schedule_wait(7,true,false,true,false));
+    assert(polls==1 && writes==2 && reads==2);
+    usb_in=0;
+    mode=0; assert(schedule_wait(7,true,false,true,false));
+    mode=2; assert(schedule_wait(7,true,false,true,false));
+    assert(polls==3 && delays==2 && reads==2 && !armed);
     perf_t out;
     perf_read((uint8_t*)&out);
     assert(!memcmp(out.magic,"PF03",4) && !out.cpu_mhz);
@@ -114,6 +122,20 @@ int main(void){
     assert(!out.active && out.wait_ms==60);
     perf_start(); perf_sample(true); perf_read((uint8_t*)&out);
     assert(!out.active && !out.wait_ms && !out.mean_in && !out.completions);
+    // Advance one complete revolution and five more completions, keeping
+    // every individual sample increment strictly smaller than 2^32.
+    for(unsigned i=0;i<65536;i++) {
+        count+=65536;
+        perf_bytes(65536*256);
+        ticks+=1000;
+        now+=1000000;
+        perf_sample(false);
+    }
+    perf_read((uint8_t*)&out);
+    assert(out.completions==0 && out.mean_in==256);
+    count+=5; perf_bytes(5*256); perf_sample(true);
+    perf_read((uint8_t*)&out);
+    assert(out.completions==5 && out.mean_in==256);
     return 0;
 }
 """

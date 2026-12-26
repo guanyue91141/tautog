@@ -23,15 +23,26 @@ void schedule_wake(void)
 {
     if (atomic_exchange(&armed, false)) {
         uint64_t value = 1;
-        (void)write(usb_event, &value, sizeof(value));
+        // A failed signal is bounded by the 5 ms timeout.
+        if (write(usb_event, &value, sizeof(value)) != sizeof(value)) return;
     }
 }
 
-void schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space)
+// If a callback won the race with a FIFO recheck, drain its notification
+// before the next wait. IDF eventfd reads are nonblocking.
+static bool disarm(bool readable)
+{
+    bool signalled = !atomic_exchange(&armed, false);
+    if (!signalled && !readable) return true;
+    uint64_t value;
+    return read(usb_event, &value, sizeof(value)) == sizeof(value);
+}
+
+bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space)
 {
     if (usb_event < 0 || usb_event >= FD_SETSIZE || fd < 0 || fd >= FD_SETSIZE) {
         vTaskDelay(1);
-        return;
+        return true;
     }
     fd_set rd, wr;
     FD_ZERO(&rd);
@@ -44,16 +55,19 @@ void schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_
     atomic_store(&armed, true);
     if ((want_usb && tud_printer_read_available()) ||
         (want_space && tud_printer_write_available())) {
-        atomic_store(&armed, false);
-        return;
+        if (!disarm(false)) {
+            vTaskDelay(1);
+            return true;
+        }
+        return false;
     }
     struct timeval timeout = {.tv_usec = 5000};
     int n = select((fd > usb_event ? fd : usb_event) + 1, &rd, &wr, NULL, &timeout);
-    atomic_store(&armed, false);
+    if (!disarm(n > 0 && FD_ISSET(usb_event, &rd))) n = -1;
     if (n < 0) {
         vTaskDelay(1);
-    } else if (n && FD_ISSET(usb_event, &rd)) {
-        uint64_t value;
-        (void)read(usb_event, &value, sizeof(value));
     }
+    // A ready descriptor can return synchronously even across a tick.
+    // Only a full timeout or a forced delay resets the work budget.
+    return n <= 0;
 }

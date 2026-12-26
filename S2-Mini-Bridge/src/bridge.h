@@ -12,7 +12,7 @@ typedef struct { uint8_t token[32], phase, role; } snapshot_t;
 enum { BRIDGE_CHUNK = 4096 };
 void schedule_start(void);
 void schedule_wake(void);
-void schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space);
+bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space);
 void perf_start(void);
 void perf_sample(bool final);
 void perf_wait(bool waiting);

@@ -24,7 +24,7 @@ A 板烧录 `ap`，B 板烧录 `station`。各用 USB 接入一台电脑，A 板
 > [!WARNING]
 > 默认 [src/pair.h](src/pair.h) 中的 SSID 和密码已公开，其他人可以复制同一配对。实际运维请先生成独立凭据。此前烧录过公开凭据的两块板也需要一起更新。
 
-1. 下载[仓库的源码 ZIP](https://github.com/guanyue91141/tautog/archive/refs/heads/main.zip)，解压到独立目录，例如 `C:/tautog-build`。以下步骤在**解压副本**的 `S2-Mini-Bridge` 目录执行，避免把新生成的私密凭据提交到 Git。
+1. 在仓库中选择所需提交，记录完整提交号，从该提交页面下载源码 ZIP（检查 S2-Mini-Bridge/CMakeLists.txt 中的固件版本为 0.3.3），解压到独立目录，例如 `C:/tautog-build`。以下步骤在**解压副本**的 `S2-Mini-Bridge` 目录执行，避免把新生成的私密凭据提交到 Git。
 2. 将 `src/pair.h` 改名为 `src/pair.public.h`。首次执行 `pio run` 时，[配对脚本](tools/pair.py) 会在原位置创建随机 SSID 和 128 位随机口令。保留原文件时会直接使用公开凭据。
 3. 在同一个目录一次构建 AP 和 Station。妥善保存新生成的 `pair.h` 和固件包。换电脑重新编译时沿用这份私有文件，换配对密码时同时更新两块板。
 
@@ -123,14 +123,14 @@ sudo python3 tools/bridge.py status
 
 使用新解压的工程构建，避免旧的 sdkconfig.ap、sdkconfig.station 覆盖默认配置。CPU 240 MHz、编译优化 -O2，Flash 使用 80 MHz，二级引导请求 QIO。启动时探测 PSRAM，缺失时继续使用内部内存。外部堆只对显式申请它的代码开放，USB DMA、收发队列和转发缓冲均留在片内。无需手工修改烧录命令中的 Flash 模式。
 
-AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取邻近信号加权得分最低的信道，全平或扫描失败时采用 6。启动会多花约 1 至 2 秒，连接期间保持信道。TCP 收发各 32 KiB，接收邮箱 25 项。
+AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取主、副信道邻近信号加权得分最低的信道，全平或扫描失败时采用 6，驱动初始化失效则按系统错误处理。启动会多花约 1 至 2 秒，连接期间保持信道。TCP 收发各 32 KiB，接收邮箱 25 项。
 
 完成一轮回显或终端传输并释放设备后运行 `python tools/bridge.py perf`。首次会话之前显示 No session sample yet。每秒及转发结束时发布快照，空闲重连保留上一轮结果。
 
 - active、elapsed_ms、idle、cpu_mhz 表示当前是否在转发、累计时长、会话平均 CPU 空闲率和配置主频。
 - internal_free、internal_min、largest_dma、psram 为内部堆剩余量、上电后内部堆低水位、最大连续 DMA 可用块、外部堆总量，单位 B。
 - channel、rssi 是采样时的信道和对端信号强度（dBm，0 表示无读数）。末次采样如果对端已断开，信号可能为 0。
-- mean_in_est 是送入 USB IN 的字节数除以完成次数 completions 的估算值，包含在途数据和零长度包。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
+- mean_in_est 是送入 USB IN 的字节数除以完成次数 completions 的估算值，包含在途数据和零长度包，极短会话还可能计入上一笔同步传输的迟到回调。时长、完成次数和等待时间显示低 32 位，平均长度按全会话累计值计算。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
 
 ## 0.3.3 的批量传输
 

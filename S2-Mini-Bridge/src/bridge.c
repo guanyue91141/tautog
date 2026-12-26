@@ -270,9 +270,8 @@ void transfer(int fd)
             slice = xTaskGetTickCount();
             bytes = 0;
         } else if (!progressed) {
-            schedule_wait(fd, !draining && got == rx_size, sent < tx_size,
-                          sent == tx_size, !draining && got < rx_size);
-            if (now != xTaskGetTickCount()) {
+            if (schedule_wait(fd, !draining && got == rx_size, sent < tx_size,
+                              sent == tx_size, !draining && got < rx_size)) {
                 slice = xTaskGetTickCount();
                 bytes = 0;
             }

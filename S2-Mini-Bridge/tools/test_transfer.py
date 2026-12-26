@@ -79,18 +79,20 @@ void diag_add(unsigned i,uint32_t n){if(i==USB_FULL||i==TCP_WAIT)pressure[i==USB
 snapshot_t session_snapshot(void){return (snapshot_t){.phase=draining && ticks ? S3_DRAINING : force_reset&&ticks>=5?S3_CLOSING:S3_ACTIVE};}
 void session_end(uint8_t r){if(!reason) reason=r;}
 bool session_advance(uint8_t a,uint8_t b){(void)a;(void)b;assert(0);return false;}
-static void vTaskDelay(int n) { (void)n; assert(linked); assert(++ticks < 200000); }
+static unsigned voluntary;
+static void vTaskDelay(int n) { (void)n; assert(linked); ++voluntary; assert(++ticks < 200000); }
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 static size_t waits;
-static bool measuring;
+static bool measuring, immediate;
 void perf_start(void) { assert(!measuring); measuring=true; }
 void perf_bytes(uint32_t n) { assert(n<=BRIDGE_CHUNK && measuring); }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
-void schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
+bool schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
     assert(fd==1 && tx!=usb && !(rx && space));
     ++waits;
-    vTaskDelay(1);
+    assert(++ticks < 200000);
+    return !immediate;
 }
 static size_t min_sz(size_t x, size_t y) { return x < y ? x : y; }
 static int tud_printer_read_available(void) { return at < N; }
@@ -165,6 +167,13 @@ int main(void) {
     assert(waits > 0 && pressure[0] && pressure[1]);
     assert(!memcmp(out_a, b, N) && !memcmp(out_b, a, N));
 
+    // Rechecking USB can cross a tick without ever blocking. A stream of
+    // immediate returns must still force periodic voluntary delays.
+    at=rb=N; bt=ra=ticks=voluntary=0; immediate=true; failure=2;
+    reset_est();
+    transfer(1);
+    assert(!linked && ticks>=100 && voluntary>=20);
+    immediate=false; failure=0;
     // Reset signal must terminate transfer() promptly and clear link state.
     at = bt = ra = rb = ticks = 0;
     pressure[1] = 0;

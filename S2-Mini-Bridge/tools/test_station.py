@@ -13,6 +13,8 @@ stubs = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+enum { WIFI_SECOND_CHAN_NONE, WIFI_SECOND_CHAN_ABOVE, WIFI_SECOND_CHAN_BELOW };
+typedef struct {int primary, second, rssi;} wifi_ap_record_t;
 typedef int esp_event_base_t, esp_err_t, portMUX_TYPE;
 typedef uint32_t TickType_t;
 enum { WIFI_EVENT_STA_START, WIFI_EVENT_STA_CONNECTED, WIFI_EVENT_STA_DISCONNECTED };
@@ -40,6 +42,11 @@ int main(void) {
     assert(choose_channel(scores) == 11);
     weigh(scores, 11, -85);
     assert(choose_channel(scores) == 11);
+    uint32_t wide[3] = {0};
+    weigh_ap(wide, &(wifi_ap_record_t){1, WIFI_SECOND_CHAN_ABOVE, -50});
+    assert(choose_channel(wide) == 11 && wide[0] > 0 && wide[2] == 0);
+    weigh_ap(wide, &(wifi_ap_record_t){11, WIFI_SECOND_CHAN_BELOW, -50});
+    assert(wide[0] == 128 && wide[1] == 96 && wide[2] == 96);
     now = UINT32_MAX - 500;
     wifi_event(NULL, 0, WIFI_EVENT_STA_START, NULL);
     result = ESP_ERR_WIFI_CONN;

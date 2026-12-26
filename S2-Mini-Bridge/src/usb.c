@@ -118,6 +118,8 @@ void usb_start(void)
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
     snprintf(serial, sizeof(serial), "%02X%02X%02X%02X%02X%02X", MAC2STR(mac));
     tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG();
+    // Let endpoint completion finish before waking the priority-5 bridge.
+    cfg.task.priority = 6;
     cfg.descriptor.device = &dev;
     cfg.descriptor.full_speed_config = config;
     cfg.descriptor.string = strings;

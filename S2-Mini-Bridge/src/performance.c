@@ -19,7 +19,7 @@ _Static_assert(sizeof(perf_t) == 64, "PERF3 size");
 static portMUX_TYPE perf_guard = portMUX_INITIALIZER_UNLOCKED;
 static perf_t published = {.magic = "PF03"};
 static struct {
-    uint64_t start, idle, wait_start, wait_us, bytes;
+    uint64_t start, idle, wait_start, wait_us, bytes, completions;
     uint32_t dma;
     TickType_t sampled;
     bool waiting;
@@ -55,7 +55,12 @@ void perf_sample(bool final)
     uint64_t now = esp_timer_get_time();
     uint64_t elapsed = now - metrics.start;
     uint64_t idle = ulTaskGetIdleRunTimeCounter() - metrics.idle;
-    uint32_t count = diag_dma_count() - metrics.dma;
+    // The device counter wraps. Accumulate per-sample deltas so a session
+    // can span any number of full 32-bit turns without skewing the mean.
+    uint32_t current = diag_dma_count();
+    metrics.completions += (uint32_t)(current - metrics.dma);
+    metrics.dma = current;
+    uint64_t count = metrics.completions;
     uint64_t waiting = metrics.wait_us + (metrics.waiting ? now - metrics.wait_start : 0);
     uint8_t channel = 0;
     wifi_second_chan_t secondary;
@@ -71,7 +76,7 @@ void perf_sample(bool final)
         .largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
         .psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
         .channel = channel, .rssi = rssi,
-        .mean_in = count ? metrics.bytes / count : 0, .completions = count,
+        .mean_in = count ? metrics.bytes / count : 0, .completions = (uint32_t)count,
         .wait_ms = waiting / 1000,
         .fifo = CFG_TUD_PRINTER_TX_BUFSIZE, .batch = CFG_TUD_PRINTER_TX_EPSIZE,
     };

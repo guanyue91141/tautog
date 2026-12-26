@@ -60,6 +60,15 @@ static void weigh(uint32_t scores[3], int channel, int rssi)
     }
 }
 
+static void weigh_ap(uint32_t scores[3], const wifi_ap_record_t *ap)
+{
+    weigh(scores, ap->primary, ap->rssi);
+    if (ap->second == WIFI_SECOND_CHAN_ABOVE)
+        weigh(scores, ap->primary + 4, ap->rssi);
+    if (ap->second == WIFI_SECOND_CHAN_BELOW)
+        weigh(scores, ap->primary - 4, ap->rssi);
+}
+
 static uint8_t choose_channel(const uint32_t scores[3])
 {
     int best = 0;
@@ -81,9 +90,11 @@ static uint8_t startup_channel(void)
     for (unsigned i = 0; ok && i < count; ++i) {
         wifi_ap_record_t record;
         ok = esp_wifi_scan_get_ap_record(&record) == ESP_OK;
-        if (ok) weigh(scores, record.primary, record.rssi);
+        if (ok) weigh_ap(scores, &record);
     }
     esp_wifi_clear_ap_list();
+    // A failed scan falls back to 6. A missing Wi-Fi driver at teardown
+    // would also prevent bringing up the AP and is fatal.
     ESP_ERROR_CHECK(esp_wifi_stop());
     return ok ? choose_channel(scores) : 6;
 }

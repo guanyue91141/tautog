@@ -21,6 +21,7 @@ def validate(role, secrets):
         "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
         "FREERTOS_RUN_TIME_COUNTER_TYPE_U64": 1, "FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER": 1,
         "ESPTOOLPY_FLASHMODE_QIO": 1, "ESPTOOLPY_FLASHFREQ_80M": 1,
+        "SPIRAM": 1, "SPIRAM_SPEED_80M": 1,
         "SPIRAM_IGNORE_NOTFOUND": 1, "SPIRAM_USE_CAPS_ALLOC": 1,
     }.items():
         if f"#define CONFIG_{key} {value}" not in config:
