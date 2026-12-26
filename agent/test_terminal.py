@@ -158,6 +158,10 @@ print("ready", flush=True)
              "连接中断"),
             ("""print('[SESSION3] {"id":0,"phase":"Closing","end":"Transport","proxy":null,"message":123}',file=sys.stderr)""",
              "会话状态"),
+            ("""print('[SESSION3] {"id":0,"phase":"Closing","phase":"Active","end":null,"proxy":null,"message":""}',file=sys.stderr)""",
+             "会话状态"),
+            ("""print('[SESSION3] {"id":0,"phase":"Active","end":null,"proxy":null,"message":"","extra":0}',file=sys.stderr)""",
+             "会话状态"),
             ("print('[SESSION3] {bad',file=sys.stderr)", "会话状态"),
             ("print('x'*70000,file=sys.stderr)", "会话状态"),
             ("""print('[SESSION3] {"id":0,"phase":"Active","end":null,"proxy":null,"message":""}',file=sys.stderr)

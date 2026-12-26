@@ -65,6 +65,13 @@ fn config_file() -> Option<PathBuf> {
     };
     root.map(|p| p.join("tautog").join("settings.json"))
 }
+// Serde also accepts positional arrays for structs. These records require named fields.
+fn decode_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
 impl Config {
     pub fn saved_code(&self) -> Option<&str> {
         if self.wireless {
@@ -96,7 +103,7 @@ impl Config {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         // Do not echo settings values (including saved codes) in GUI or MCP errors.
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "settings.json 格式或参数无效");
-        let cfg: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let cfg: Self = decode_object(bytes).ok_or_else(invalid)?;
         if !(1..=30).contains(&cfg.channel)
             || !(1..=8).contains(&cfg.chunk)
             || !(3..=120).contains(&cfg.timeout)
@@ -268,7 +275,7 @@ impl Session {
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
                 let item = if let Some(json) = trimmed.strip_prefix(PREFIX) {
-                    let Ok(event) = serde_json::from_str::<Event>(json) else {
+                    let Some(event) = decode_object::<Event>(json.as_bytes()) else {
                         continue;
                     };
                     if event.id != id {
@@ -276,7 +283,7 @@ impl Session {
                     }
                     Msg::State(event)
                 } else if let Some(json) = trimmed.strip_prefix(crate::proxy::STATS_PREFIX) {
-                    let Ok(stats) = serde_json::from_str::<SessionStats>(json) else {
+                    let Some(stats) = decode_object::<SessionStats>(json.as_bytes()) else {
                         continue;
                     };
                     Msg::Stats(stats)
@@ -386,6 +393,15 @@ mod tests {
         }
         let saved: Config = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert!(saved.wireless && saved.board == c.board && saved.remembered.is_empty());
+    }
+    #[test]
+    fn positional_records_are_rejected() {
+        let settings = br#"[false,"",false,"",0,23,8,15,18,15,false,false,1080,"",{}]"#;
+        assert!(Config::decode(settings).is_err());
+        assert!(decode_object::<Event>(br#"[1,"Active",null,null,""]"#).is_none());
+        assert!(decode_object::<SessionStats>(b"[0,0,0,0,0,0,0,0,0,0]").is_none());
+        let stats = serde_json::to_string(&SessionStats::default()).unwrap();
+        assert!(decode_object::<SessionStats>(format!(" \n {stats}").as_bytes()).is_some());
     }
     #[test]
     fn worker_event_requires_explicit_optional_fields() {

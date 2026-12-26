@@ -18,6 +18,13 @@ MAX_OUTPUT = 65536
 CLOSE_TIMEOUT = 3.5
 
 
+def event_object(pairs):
+    event = dict(pairs)
+    if len(event) != len(pairs) or event.keys() != {"id", "phase", "end", "proxy", "message"}:
+        raise ValueError("会话事件字段无效")
+    return event
+
+
 async def discard(stream):
     while await stream.read(8192):
         pass
@@ -124,9 +131,8 @@ class Terminal:
                 if message.startswith("错误：".encode()):
                     raise ConnectionError(message.decode(errors="replace").strip())
                 if message.startswith(b"[SESSION3] "):
-                    event = json.loads(message.split(b" ", 1)[1])
+                    event = json.loads(message.split(b" ", 1)[1], object_pairs_hook=event_object)
                     if (not isinstance(event, dict)
-                            or event.keys() != {"id", "phase", "end", "proxy", "message"}
                             or type(event["id"]) is not int or not 0 <= event["id"] < 2**64
                             or event["phase"] not in ("Connecting", "Authenticating", "Active", "Closing")
                             or not isinstance(event["message"], str)

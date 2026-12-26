@@ -49,6 +49,7 @@ async def check(live=False, ask_pin=False):
                 for config, expected in [
                     ({"wireless": False}, "settings.json"),
                     (dict(settings, extra=True), "settings.json"),
+                    (list(settings.values()), "settings.json"),
                     (settings, "蓝牙设备"),
                     (dict(settings, mac="01:23:45:67:89:AB"), "六位固定码"),
                     (dict(settings, wireless=True, board="invalid"), "无线板卡"),
