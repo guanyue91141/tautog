@@ -33,11 +33,3 @@ void diag_read(uint8_t *data)
     memcpy(data, &diag, sizeof(diag));
     portEXIT_CRITICAL(&guard);
 }
-
-uint32_t diag_dma_count(void)
-{
-    portENTER_CRITICAL(&guard);
-    uint32_t count = diag.counters[DMA_DONE];
-    portEXIT_CRITICAL(&guard);
-    return count;
-}

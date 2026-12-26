@@ -121,20 +121,20 @@ sudo python3 tools/bridge.py status
 
 ## 0.3.3 性能参数
 
-使用新解压的工程构建，避免旧的 sdkconfig.ap、sdkconfig.station 覆盖默认配置。CPU 240 MHz、编译优化 -O2，Flash 使用 80 MHz，二级引导请求 QIO。启动时探测 PSRAM，缺失时继续使用内部内存。外部堆只对显式申请它的代码开放，USB DMA、收发队列和转发缓冲均留在片内。无需手工修改烧录命令中的 Flash 模式。
+使用新解压的工程构建，避免旧的 sdkconfig.ap、sdkconfig.station 覆盖默认配置。CPU 240 MHz、编译优化 -O2，Flash 使用 80 MHz，二级引导请求 QIO。默认关闭 PSRAM，省去启动自检。需要检测外部内存时，在首次构建前将 psram.defaults 的四行追加到 sdkconfig.defaults 末尾。启用后若探测不到 PSRAM，仍可继续启动。USB DMA、收发队列和转发缓冲均留在片内。无需手工修改烧录命令中的 Flash 模式。
 
 AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取主、副信道邻近信号加权得分最低的信道，全平或扫描失败时采用 6，驱动初始化失效则按系统错误处理。启动会多花约 1 至 2 秒，连接期间保持信道。TCP 收发各 32 KiB，接收邮箱 25 项。
 
 完成一轮回显或终端传输并释放设备后运行 `python tools/bridge.py perf`。首次会话之前显示 No session sample yet。每秒及转发结束时发布快照，空闲重连保留上一轮结果。
 
-- active、elapsed_ms、idle、cpu_mhz 表示当前是否在转发、累计时长、会话平均 CPU 空闲率和配置主频。
+- active、elapsed_ms、idle、cpu_mhz 表示当前是否在转发、累计时长、会话平均 CPU 空闲率和采样时的主频。
 - internal_free、internal_min、largest_dma、psram 为内部堆剩余量、上电后内部堆低水位、最大连续 DMA 可用块、外部堆总量，单位 B。
 - channel、rssi 是采样时的信道和对端信号强度（dBm，0 表示无读数）。末次采样如果对端已断开，信号可能为 0。
-- mean_in_est 是送入 USB IN 的字节数除以完成次数 completions 的估算值，包含在途数据和零长度包，极短会话还可能计入上一笔同步传输的迟到回调。时长、完成次数和等待时间显示低 32 位，平均长度按全会话累计值计算。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
+- mean_in 是本次转发期间提交并成功完成的非空 USB IN 传输的平均字节数，completions 是对应次数。同步、在途、失败和零长度包均排除。无有效样本时两项均为 0。时长、完成次数和等待时间显示低 32 位，平均长度按全会话累计值计算。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
 
 ## 0.3.3 的批量传输
 
-USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 DMA 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 4096 B。转发阶段等待 TCP 就绪或 USB 完成通知，最长等待 5 ms 后重新检查状态。
+USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 DMA 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 4096 B。转发阶段等待 TCP 就绪或 USB 完成通知，请求 1 ms 超时，唤醒后重新检查状态。
 
 Windows 和 Linux 无线终端各预提交两次 4096 字节读取，按提交顺序消费实际收到的字节。短包可提前完成读取，零长度包不会关闭终端。两端应用的发送分块参数保持独立。
 

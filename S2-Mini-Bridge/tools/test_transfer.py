@@ -83,14 +83,14 @@ static unsigned voluntary;
 static void vTaskDelay(int n) { (void)n; assert(linked); ++voluntary; assert(++ticks < 200000); }
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 static size_t waits;
-static bool measuring, immediate;
+static bool measuring, immediate, sparse;
 void perf_start(void) { assert(!measuring); measuring=true; }
-void perf_bytes(uint32_t n) { assert(n<=BRIDGE_CHUNK && measuring); }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
 bool schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
     assert(fd==1 && tx!=usb && !(rx && space));
     ++waits;
+    if (sparse) { ticks+=4; return true; }
     assert(++ticks < 200000);
     return !immediate;
 }
@@ -120,6 +120,11 @@ static int recv(int fd, void *p, size_t n, int flags) {
         est_recv_off += take;
         return (int)take;
     }
+    if (sparse) {
+        if (bt==6400 && ra==bt) return 0;
+        if (bt/64==ticks/4) { errno=EAGAIN; return -1; }
+        assert(n>=64); memcpy(p,b+bt,64); bt+=64; return 64;
+    }
     if (flags==MSG_PEEK) {
         if (failure==2) return 0;
         if (failure==3) {errno=ECONNRESET; return -1;}
@@ -130,6 +135,7 @@ static int recv(int fd, void *p, size_t n, int flags) {
     n = min_sz(n, N - bt); memcpy(p, b + bt, n); bt += n; return (int)n;
 }
 static size_t tud_printer_write_available(void) {
+    if (sparse) return 8192;
     if (failure) return 0;
     return (ticks < 200 || ticks % 5 == 0) ? 0 : (ticks % 99) + 1;
 }
@@ -167,6 +173,12 @@ int main(void) {
     assert(waits > 0 && pressure[0] && pressure[1]);
     assert(!memcmp(out_a, b, N) && !memcmp(out_b, a, N));
 
+    // 100 sparse arrivals with idle time between work periods.
+    at=rb=N; bt=ra=ticks=voluntary=0; sparse=true;
+    reset_est();
+    transfer(1);
+    assert(!linked && ticks==400 && !voluntary && ra==6400 && !memcmp(out_a,b,ra));
+    sparse=false;
     // Rechecking USB can cross a tick without ever blocking. A stream of
     // immediate returns must still force periodic voluntary delays.
     at=rb=N; bt=ra=ticks=voluntary=0; immediate=true; failure=2;

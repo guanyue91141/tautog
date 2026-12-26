@@ -10,13 +10,13 @@ enum { LINKS, EXPIRED, USB_FULL, TCP_WAIT, USB_PEAK, DMA_DONE, TCP_TX, TCP_RX,
 typedef struct { uint8_t token[32], phase, role; } snapshot_t;
 
 enum { BRIDGE_CHUNK = 4096 };
-void schedule_start(void);
 void schedule_wake(void);
 bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space);
 void perf_start(void);
 void perf_sample(bool final);
 void perf_wait(bool waiting);
-void perf_bytes(uint32_t n);
+void perf_submit(void);
+void perf_complete(uint32_t bytes);
 void perf_read(uint8_t *data);
 int radio_rssi(void);
 void usb_start(void);
@@ -34,4 +34,3 @@ void diag_add(unsigned index, uint32_t n);
 void diag_peak(uint32_t n);
 void diag_set(unsigned index, uint32_t n);
 void diag_read(uint8_t *data);
-uint32_t diag_dma_count(void);

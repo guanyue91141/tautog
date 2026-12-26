@@ -253,7 +253,6 @@ void transfer(int fd)
                 got += written;
                 diag_peak(CFG_TUD_PRINTER_TX_BUFSIZE - space + written);
                 bytes += written;
-                perf_bytes(written);
                 if (written) {
                     progressed = true;
                     stalled = false;

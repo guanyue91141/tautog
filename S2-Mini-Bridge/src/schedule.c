@@ -1,73 +1,61 @@
 #include <stdatomic.h>
-#include <unistd.h>
-#include <sys/select.h>
-#include "esp_vfs_eventfd.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "lwip/sockets.h"
+#include "lwip/sys.h"
 #include "tusb.h"
 #include "bridge.h"
 
-// One descriptor for the lifetime of the device. TinyUSB callbacks run
-// in task context. Never allocate, poll TCP or touch a FIFO in a callback.
-static int usb_event = -1;
-static atomic_bool armed;
-
-void schedule_start(void)
-{
-    esp_vfs_eventfd_config_t cfg = {.max_fds = 1};
-    if (esp_vfs_eventfd_register(&cfg) == ESP_OK)
-        usb_event = eventfd(0, 0);
-}
+// ESP-IDF 5.5 uses a per-thread binary semaphore for lwip_select(), as in
+// port/esp32xx/vfs_lwip.c. Borrow it only during this task's readiness wait.
+// No VFS descriptor tables, heap allocations per wait or callback locks.
+#if !LWIP_NETCONN_SEM_PER_THREAD || LWIP_MPU_COMPATIBLE || !CONFIG_FREERTOS_UNICORE
+#error This scheduler requires single-core ESP-IDF with per-thread lwIP semaphores
+#endif
+static _Atomic(SemaphoreHandle_t) waiting;
 
 void schedule_wake(void)
 {
-    if (atomic_exchange(&armed, false)) {
-        uint64_t value = 1;
-        // A failed signal is bounded by the 5 ms timeout.
-        if (write(usb_event, &value, sizeof(value)) != sizeof(value)) return;
-    }
-}
-
-// If a callback won the race with a FIFO recheck, drain its notification
-// before the next wait. IDF eventfd reads are nonblocking.
-static bool disarm(bool readable)
-{
-    bool signalled = !atomic_exchange(&armed, false);
-    if (!signalled && !readable) return true;
-    uint64_t value;
-    return read(usb_event, &value, sizeof(value)) == sizeof(value);
+    // Called only from the higher-priority TinyUSB task on the single S2 core.
+    SemaphoreHandle_t sem = atomic_exchange(&waiting, NULL);
+    if (sem) (void)xSemaphoreGive(sem);
 }
 
 bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space)
 {
-    if (usb_event < 0 || usb_event >= FD_SETSIZE || fd < 0 || fd >= FD_SETSIZE) {
+    sys_sem_t *slot = sys_thread_sem_get();
+    if (!slot || !*slot || fd < 0 || fd >= FD_SETSIZE) {
         vTaskDelay(1);
         return true;
     }
-    fd_set rd, wr;
-    FD_ZERO(&rd);
-    FD_ZERO(&wr);
-    FD_SET(usb_event, &rd);
-    if (want_rx) FD_SET(fd, &rd);
-    if (want_tx) FD_SET(fd, &wr);
-    // Recheck after arming so completion between polling and select cannot
-    // cost a timeout. Don't watch TCP RX while the USB destination is full.
-    atomic_store(&armed, true);
-    if ((want_usb && tud_printer_read_available()) ||
-        (want_space && tud_printer_write_available())) {
-        if (!disarm(false)) {
-            vTaskDelay(1);
-            return true;
+    SemaphoreHandle_t sem = *slot;
+    int rc = 0;
+    uint64_t idle = ulTaskGetIdleRunTimeCounter();
+    atomic_store(&waiting, sem);
+    // Recheck both FIFOs with the wakeup armed. No socket API except
+    // lwip_select may use the borrowed semaphore until we disarm it.
+    if (!(want_usb && tud_printer_read_available()) &&
+        !(want_space && tud_printer_write_available())) {
+        if (want_rx || want_tx) {
+            fd_set rd, wr;
+            FD_ZERO(&rd);
+            FD_ZERO(&wr);
+            if (want_rx) FD_SET(fd, &rd);
+            if (want_tx) FD_SET(fd, &wr);
+            struct timeval timeout = {.tv_usec = 1000};
+            rc = lwip_select(fd + 1, &rd, &wr, NULL, &timeout);
+        } else {
+            (void)xSemaphoreTake(sem, 1);
         }
-        return false;
     }
-    struct timeval timeout = {.tv_usec = 5000};
-    int n = select((fd > usb_event ? fd : usb_event) + 1, &rd, &wr, NULL, &timeout);
-    if (!disarm(n > 0 && FD_ISSET(usb_event, &rd))) n = -1;
-    if (n < 0) {
+    // A USB notification can race with socket readiness or the FIFO
+    // recheck. Never let a pending signal escape to the next lwIP call.
+    if (!atomic_exchange(&waiting, NULL)) (void)xSemaphoreTake(sem, 0);
+    if (rc < 0) {
         vTaskDelay(1);
+        return true;
     }
-    // A ready descriptor can return synchronously even across a tick.
-    // Only a full timeout or a forced delay resets the work budget.
-    return n <= 0;
+    // Reset the work budget only if idle actually got CPU time.
+    return ulTaskGetIdleRunTimeCounter() != idle;
 }

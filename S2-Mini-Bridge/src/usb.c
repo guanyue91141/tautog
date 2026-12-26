@@ -72,6 +72,7 @@ void tud_printer_soft_reset_cb(uint8_t itf)
 {
     (void)itf;
     session_end(END_RESET);
+    schedule_wake();
 }
 
 bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_request_t const *r)
@@ -83,6 +84,7 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
     }
     if (stage == CONTROL_STAGE_DATA && r->bmRequestType == 0x41) {
         bool ok = session_control(r->bRequest, r->wValue, payload);
+        if (ok && (r->bRequest == CLOSE3 || r->bRequest == ABORT3)) schedule_wake();
         memset(payload, 0, sizeof(payload));
         return ok;
     }

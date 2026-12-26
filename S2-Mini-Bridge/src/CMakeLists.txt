@@ -16,3 +16,7 @@ foreach(name IN ITEMS espressif__tinyusb espressif__esp_tinyusb)
 endforeach()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE ${printer_defs})
 target_compile_definitions(${COMPONENT_LIB} PRIVATE BRIDGE_VERSION="${PROJECT_VER}")
+
+# Track the actual printer endpoint completion length. The stock application
+# callback has no length parameter. Keep the pinned TinyUSB sources unmodified.
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=printerd_xfer_cb" "-Wl,--wrap=usbd_edpt_xfer")

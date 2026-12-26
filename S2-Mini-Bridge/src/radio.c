@@ -1,3 +1,5 @@
+#include <assert.h>
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_event.h"
@@ -56,7 +58,7 @@ static void weigh(uint32_t scores[3], int channel, int rssi)
     for (int i = 0; i < 3; ++i) {
         int distance = channel - candidates[i];
         if (distance < 0) distance = -distance;
-        if (distance < 5) scores[i] += (5 - distance) * strength;
+        if (distance < 5) scores[i] += (unsigned)(5 - distance) * strength;
     }
 }
 
@@ -96,7 +98,11 @@ static uint8_t startup_channel(void)
     // A failed scan falls back to 6. A missing Wi-Fi driver at teardown
     // would also prevent bringing up the AP and is fatal.
     ESP_ERROR_CHECK(esp_wifi_stop());
-    return ok ? choose_channel(scores) : 6;
+    if (!ok || !count) {
+        ESP_LOGW("S2", "Channel survey %s; using 6", ok ? "empty" : "failed");
+        return 6;
+    }
+    return choose_channel(scores);
 }
 #endif
 

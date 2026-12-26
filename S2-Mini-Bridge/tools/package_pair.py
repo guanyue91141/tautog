@@ -21,11 +21,13 @@ def validate(role, secrets):
         "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
         "FREERTOS_RUN_TIME_COUNTER_TYPE_U64": 1, "FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER": 1,
         "ESPTOOLPY_FLASHMODE_QIO": 1, "ESPTOOLPY_FLASHFREQ_80M": 1,
-        "SPIRAM": 1, "SPIRAM_SPEED_80M": 1,
-        "SPIRAM_IGNORE_NOTFOUND": 1, "SPIRAM_USE_CAPS_ALLOC": 1,
     }.items():
         if f"#define CONFIG_{key} {value}" not in config:
             raise ValueError(f"{role}: stale CONFIG_{key}, rebuild in a clean directory")
+    if "#define CONFIG_SPIRAM 1" in config:
+        for option in ("SPIRAM_SPEED_80M", "SPIRAM_IGNORE_NOTFOUND", "SPIRAM_USE_CAPS_ALLOC"):
+            if f"#define CONFIG_{option} 1" not in config:
+                raise ValueError(f"{role}: unexpected PSRAM profile: {option}")
     parts = {name: (directory / (name + ".bin")).read_bytes()
              for name in ("bootloader", "partitions", "firmware")}
     flash = (directory / "flash_args").read_text()

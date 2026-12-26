@@ -38,9 +38,24 @@ static void bridge(void *arg)
 
 void app_main(void)
 {
-    schedule_start();
     usb_start();
     radio_start();
     BaseType_t ok = xTaskCreate(bridge, "bridge", 6144, NULL, 5, NULL);
     ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+}
+
+// EP 0x81 has at most one outstanding transfer. Mark ownership before
+// submission because completion can preempt the submitting task.
+bool __real_usbd_edpt_xfer(uint8_t, uint8_t, uint8_t *, uint16_t, bool);
+bool __wrap_usbd_edpt_xfer(uint8_t port, uint8_t ep, uint8_t *buf, uint16_t len, bool is_isr)
+{
+    if (ep == 0x81 && len) perf_submit();
+    return __real_usbd_edpt_xfer(port, ep, buf, len, is_isr);
+}
+
+bool __real_printerd_xfer_cb(uint8_t, uint8_t, xfer_result_t, uint32_t);
+bool __wrap_printerd_xfer_cb(uint8_t port, uint8_t ep, xfer_result_t status, uint32_t bytes)
+{
+    if (ep == 0x81) perf_complete(status == XFER_RESULT_SUCCESS ? bytes : 0);
+    return __real_printerd_xfer_cb(port, ep, status, bytes);
 }

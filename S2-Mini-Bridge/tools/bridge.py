@@ -431,7 +431,7 @@ def performance(dev):
     return (f"active={active} elapsed_ms={ms} idle={idle/10:.1f}% cpu_mhz={cpu} "
             f"internal_free={free} internal_min={minimum} largest_dma={largest} "
             f"psram={psram} channel={channel} rssi={rssi} "
-            f"mean_in_est={mean} completions={completions} tcp_wait_ms={waiting} "
+            f"mean_in={mean} completions={completions} tcp_wait_ms={waiting} "
             f"fifo={fifo} batch={batch}")
 
 

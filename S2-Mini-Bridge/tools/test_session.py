@@ -17,6 +17,7 @@ stubs = r"""
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+void schedule_wake(void){}
 void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
 #define BRIDGE_VERSION "0.3.3"
 #define portMUX_TYPE int

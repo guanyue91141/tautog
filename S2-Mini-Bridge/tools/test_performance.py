@@ -17,7 +17,7 @@ stubs = r"""
 #define MALLOC_CAP_8BIT 2
 #define MALLOC_CAP_DMA 4
 #define MALLOC_CAP_SPIRAM 8
-#define CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ 240
+#define esp_clk_cpu_freq() 240000000
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 #define CFG_TUD_PRINTER_TX_EPSIZE 2048
 #define portMUX_TYPE int
@@ -28,12 +28,10 @@ stubs = r"""
 typedef uint32_t TickType_t;
 typedef int wifi_second_chan_t;
 static uint64_t now, idle;
-static uint32_t ticks, count;
+static uint32_t ticks;
 static uint64_t esp_timer_get_time(void){return now;}
 #define ulTaskGetIdleRunTimeCounter() idle_time()
 static uint64_t idle_time(void){return idle;}
-#define diag_dma_count() count_dma()
-static uint32_t count_dma(void){return count;}
 #define xTaskGetTickCount() ticks
 #define esp_wifi_get_channel(chan, other) (*(chan)=11, (void)(other))
 #define radio_rssi() (-62)
@@ -41,33 +39,34 @@ static uint32_t count_dma(void){return count;}
 #define heap_caps_get_minimum_free_size(caps) (50000+(caps))
 #define heap_caps_get_largest_free_block(caps) (30000+(caps))
 #define heap_caps_get_total_size(caps) ((caps)==8 ? 2097152 : 0)
-#define ESP_OK 0
-typedef struct { int max_fds; } esp_vfs_eventfd_config_t;
-#define esp_vfs_eventfd_register(cfg) ((cfg)->max_fds-1)
-#define eventfd(x,y) 3
+#define LWIP_NETCONN_SEM_PER_THREAD 1
+#define CONFIG_FREERTOS_UNICORE 1
 typedef unsigned fd_set;
 #define FD_SETSIZE 32
 #define FD_SET(i,p) (*(p)|=1u<<(i))
 #define FD_ZERO(p) (*(p)=0)
 #define FD_ISSET(i,p) (*(p)&(1u<<(i)))
 struct timeval { int tv_usec; };
-static unsigned delays, writes, reads, polls, usb_in, space, mode;
+static unsigned delays, signals, polls, usb_in, space, mode;
 #define vTaskDelay(n) (delays+=(n))
+typedef unsigned *SemaphoreHandle_t;
+typedef SemaphoreHandle_t sys_sem_t;
+static unsigned ready;
+static sys_sem_t sem=&ready;
+static sys_sem_t *sys_thread_sem_get(void){return &sem;}
+static int xSemaphoreGive(sys_sem_t s){signals++;*s=1;return 1;}
+static int xSemaphoreTake(sys_sem_t s, unsigned wait){
+    if(wait && !*s) idle+=1000;
+    int ret=*s;*s=0;return ret;
+}
 void schedule_wake(void);
 static unsigned tud_printer_read_available(void){
-    if (mode==3) schedule_wake();
+    if(mode==3) schedule_wake();
     return usb_in;
 }
 #define tud_printer_write_available() space
-static int mock_write(int fd, uint64_t *v, unsigned n){
-    assert(fd==3 && *v==1 && n==8); writes++; return 8;
-}
-static int mock_read(int fd, uint64_t *v, unsigned n){
-    assert(fd==3 && n==8); reads++; *v=1; return 8;
-}
-void schedule_wake(void);
-static int mock_select(int n, fd_set *rd, fd_set *wr, void *err, struct timeval *tv){
-    assert(n==8 && FD_ISSET(3,rd) && !err && tv->tv_usec==5000);
+static int lwip_select(int n, fd_set *rd, fd_set *wr, void *err, struct timeval *tv){
+    assert(n==8 && !err && tv->tv_usec==1000);
     polls++;
     if(mode==1){
         assert(!FD_ISSET(7,rd) && FD_ISSET(7,wr));
@@ -75,42 +74,55 @@ static int mock_select(int n, fd_set *rd, fd_set *wr, void *err, struct timeval 
         return 1;
     }
     assert(FD_ISSET(7,rd) && !FD_ISSET(7,wr));
-    *rd=0;
-    return mode==2 ? -1 : 0;
+    if(mode==2) return -1;
+    ticks++;
+    if(mode==4) return 1; // crosses tick without running idle
+    idle+=1000;return 1;
 }
-#define write mock_write
-#define read mock_read
-#define select mock_select
+typedef int xfer_result_t;
+#define XFER_RESULT_SUCCESS 0
+bool __real_usbd_edpt_xfer(uint8_t p,uint8_t e,uint8_t *b,uint16_t l,bool i){
+    (void)p;(void)e;(void)b;(void)l;(void)i;return true;
+}
+bool __real_printerd_xfer_cb(uint8_t p,uint8_t e,xfer_result_t r,uint32_t n){
+    (void)p;(void)e;(void)r;(void)n;return true;
+}
 """
 test = r"""
+static void submit(uint16_t n){assert(__wrap_usbd_edpt_xfer(0,0x81,NULL,n,false));}
+static void complete(unsigned n){assert(__wrap_printerd_xfer_cb(0,0x81,0,n));}
 int main(void){
-    assert(schedule_wait(7,true,false,true,false));
+    assert(schedule_wait(32,true,false,true,false));
     assert(delays==1);
-    schedule_start();
     schedule_wake();
     usb_in=1;
     assert(!schedule_wait(7,true,false,true,false));
     usb_in=0; space=1;
     assert(!schedule_wait(7,false,true,false,true));
-    assert(!polls && !writes);
+    assert(!polls && !signals);
     space=0; mode=1;
     assert(!schedule_wait(7,false,true,false,true));
-    assert(polls==1 && writes==1 && reads==1);
+    assert(polls==1 && signals==1 && !ready);
     mode=3; usb_in=1;
     assert(!schedule_wait(7,true,false,true,false));
-    assert(polls==1 && writes==2 && reads==2);
+    assert(polls==1 && signals==2 && !ready);
     usb_in=0;
-    mode=0; assert(schedule_wait(7,true,false,true,false));
+    mode=0; assert(schedule_wait(7,false,false,true,true));
+    assert(polls==1);
     mode=2; assert(schedule_wait(7,true,false,true,false));
-    assert(polls==3 && delays==2 && reads==2 && !armed);
+    assert(delays==2 && !waiting);
+    mode=4; assert(!schedule_wait(7,true,false,true,false));
+    mode=0;
+    for(int i=0;i<100;i++)
+        for(int ms=0;ms<4;ms++) assert(schedule_wait(7,true,false,true,false));
     perf_t out;
     perf_read((uint8_t*)&out);
     assert(!memcmp(out.magic,"PF03",4) && !out.cpu_mhz);
-    ticks=UINT32_MAX-500; count=UINT32_MAX-2;
+    ticks=UINT32_MAX-500;
     now=UINT32_MAX-100; idle=now-100;
     perf_start(); perf_sample(false);
     perf_wait(true); now+=50000; perf_wait(false);
-    perf_bytes(8000); count+=5;
+    for(int i=0;i<5;i++){submit(1600);complete(1600);}
     ticks+=999; now+=949000; idle+=400000;
     perf_sample(false); perf_read((uint8_t*)&out);
     assert(out.active && !out.elapsed_ms);
@@ -122,19 +134,21 @@ int main(void){
     assert(!out.active && out.wait_ms==60);
     perf_start(); perf_sample(true); perf_read((uint8_t*)&out);
     assert(!out.active && !out.wait_ms && !out.mean_in && !out.completions);
-    // Advance one complete revolution and five more completions, keeping
-    // every individual sample increment strictly smaller than 2^32.
-    for(unsigned i=0;i<65536;i++) {
-        count+=65536;
-        perf_bytes(65536*256);
-        ticks+=1000;
-        now+=1000000;
-        perf_sample(false);
-    }
-    perf_read((uint8_t*)&out);
-    assert(out.completions==0 && out.mean_in==256);
-    count+=5; perf_bytes(5*256); perf_sample(true);
-    perf_read((uint8_t*)&out);
+    submit(36); perf_start(); complete(36);  // previous sync
+    submit(2048); complete(2048);
+    submit(0); complete(0);
+    submit(128); assert(__wrap_printerd_xfer_cb(0,0x81,1,128));
+    submit(2048); // queued, not complete at end
+    perf_sample(true); perf_read((uint8_t*)&out);
+    assert(out.mean_in==2048 && out.completions==1);
+    perf_start(); complete(2048); // old generation
+    perf_sample(true); perf_read((uint8_t*)&out);
+    assert(!out.mean_in && !out.completions);
+    perf_start();
+    in.count=UINT32_MAX;
+    in.bytes=in.count*256;
+    for(int i=0;i<6;i++){ submit(256);complete(256); }
+    perf_sample(true); perf_read((uint8_t*)&out);
     assert(out.completions==5 && out.mean_in==256);
     return 0;
 }
@@ -142,6 +156,7 @@ int main(void){
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "test.exe"
     subprocess.run(["gcc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
-                   input=stubs + body("schedule.c") + body("performance.c") + test, text=True, check=True)
+                   input=stubs + body("schedule.c") + body("performance.c") + "\nbool __real_usbd_edpt_xfer" +
+                         body("main.c").split("bool __real_usbd_edpt_xfer", 1)[1] + test, text=True, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
     print("USB/TCP readiness, coalescing, fallback and PERF3 counters OK")
