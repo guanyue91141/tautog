@@ -25,6 +25,8 @@ Cargo 包名沿用 `bt-ssh`。Windows 产物为 `target/release/bt-ssh.exe`，Li
 
 脚本生成 `交付/tautog-windows-amd64.exe` 和 `交付/tautog-linux-amd64`，并打印 SHA-256。只需构建 Linux amd64 时，在原生 x86_64 Linux 或 WSL 中执行 `bash build-linux.sh`。
 
+如果本机已经安装 [MCP 适配器](agent/README.md)，`build.ps1` 会同步客户端和适配脚本，保留原注册配置。请先断开 MCP 终端，构建完成后重新加载 MCP 服务。首次安装使用 `./agent/install.ps1`。
+
 Linux 发布脚本需要 Bash、curl、sha256sum、dpkg-deb 和系统链接器。脚本从 Debian 归档下载并校验 glibc 和 libgcc，解包到用户缓存，按 glibc 2.28 链接并检查动态依赖。直接运行 Cargo 时使用本机系统库，建议在目标系统验证版本兼容性。
 
 ### 开发检查

@@ -5,7 +5,8 @@ mod session;
 pub(super) mod terminal;
 use crate::wireless::{self, Board};
 use eframe::egui::*;
-use session::{Config, Msg, SHELLS, Session, SessionStats};
+pub(crate) use session::Config;
+use session::{Msg, SHELLS, Session, SessionStats};
 use std::{
     collections::VecDeque,
     fs, io,
@@ -690,6 +691,13 @@ impl App {
             }
         }
     }
+    fn selected_target(&self) -> &str {
+        if self.cfg.wireless {
+            &self.cfg.board
+        } else {
+            &self.cfg.mac
+        }
+    }
     fn session_button(&self, ui: &mut Ui, width: f32) -> bool {
         let idle = self.idle();
         let title = match (self.cfg.server, idle) {
@@ -703,11 +711,7 @@ impl App {
             || self
                 .board()
                 .is_some_and(|b| !b.busy && (b.up || self.cfg.server));
-        let target = if self.cfg.wireless {
-            &self.cfg.board
-        } else {
-            &self.cfg.mac
-        };
+        let target = self.selected_target();
         // Automatic retries change attempt ID but keep the same stop action.
         ui.push_id(
             (
@@ -760,6 +764,7 @@ impl App {
             });
         if selected != self.cfg.board {
             self.select_board(selected);
+            self.save_config();
         }
         ui.label(
             RichText::new("使用烧录时绑定的板卡自动验证")
@@ -836,6 +841,15 @@ impl App {
             }
             if previous.0 != self.cfg.server || !previous.1.eq_ignore_ascii_case(&self.cfg.mac) {
                 self.restore_code();
+            }
+            // Invalidate the old saved target as soon as editing makes it
+            // unusable. Do not write every intermediate keystroke.
+            if !previous.1.eq_ignore_ascii_case(&self.cfg.mac)
+                && (self.cfg.mac.is_empty()
+                    || crate::address(previous.1.trim()).is_some()
+                    || crate::address(self.cfg.mac.trim()).is_some())
+            {
+                self.save_config();
             }
             if self.cfg.server {
                 label(ui, "本机终端 · 使用当前账户权限");
@@ -1420,7 +1434,13 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Persist a unique auto-selection just like an explicit selection,
+        // even when the user intends to connect through the stdio terminal.
+        let selecting = self.selected_target().is_empty();
         self.poll(ctx);
+        if selecting && !self.selected_target().is_empty() {
+            self.save_config();
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_rgb(242, 245, 250)))
             .show(ctx, |ui| {

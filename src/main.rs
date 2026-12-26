@@ -15,6 +15,8 @@ mod radio;
 mod radio;
 #[cfg(feature = "gui")]
 mod stop_pipe;
+#[cfg(feature = "gui")]
+mod terminal_client;
 mod terminal_output;
 mod transport;
 mod wireless;
@@ -53,6 +55,15 @@ fn run() -> io::Result<()> {
     #[cfg(feature = "gui")]
     if args.is_empty() {
         return gui::run();
+    }
+    #[cfg(feature = "gui")]
+    match args.first().map(String::as_str) {
+        Some("--terminal-version") if args.len() == 1 => {
+            println!("tautog-terminal-v1");
+            return Ok(());
+        }
+        Some("--terminal") => return execute(terminal_client::open(&args[1..])?),
+        _ => {}
     }
     if args.len() < 7 {
         return Err(io::Error::other("请在图形界面中选择角色"));
@@ -136,6 +147,10 @@ fn run() -> io::Result<()> {
         allow_proxy,
         exit_on_eof: server || exit_on_eof,
     };
+    execute(runtime)
+}
+
+fn execute(runtime: transport::SessionRuntime) -> io::Result<()> {
     let (reason, message) = runtime.execute();
     lifecycle::emit(lifecycle::Phase::Closing, Some(reason), None, &message);
     if reason.normal() {

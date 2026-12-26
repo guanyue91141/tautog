@@ -1,0 +1,184 @@
+"""Local stdio MCP adapter for the desktop terminal client."""
+import json
+import asyncio
+import re
+import secrets
+import shlex
+import subprocess
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+CLIENT = Path(__file__).with_name("bt-ssh.exe")
+MAX_OUTPUT = 65536
+
+
+async def discard(stream):
+    while await stream.read(8192):
+        pass
+
+
+class Terminal:
+    def __init__(self):
+        self.worker = None
+        self.lock = asyncio.Lock()
+        self.stderr_task = None
+
+    def connected(self):
+        return self.worker is not None and self.worker.returncode is None
+
+    async def close(self):
+        p, self.worker = self.worker, None
+        if p is None:
+            return
+        # EOF requests the same bounded shutdown used by a terminal client.
+        # Drain both pipes even after a command timeout or output overflow.
+        p.stdin.close()
+        stderr, self.stderr_task = self.stderr_task, None
+        readers = asyncio.gather(discard(p.stdout), stderr or discard(p.stderr),
+                                 return_exceptions=True)
+        try:
+            await asyncio.wait_for(p.wait(), 3.5)
+        except TimeoutError:
+            if p.returncode is None:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+            await p.wait()
+        finally:
+            await readers
+
+    async def send(self, data):
+        self.worker.stdin.write(data)
+        await self.worker.stdin.drain()
+
+    async def connect(self, pin):
+        if self.connected():
+            raise ValueError("已有连接，请先断开")
+        if pin and not re.fullmatch(r"[0-9]{6}", pin):
+            raise ValueError("需要六位配对码，保留前导零")
+        await self.close()
+        self.worker = await asyncio.create_subprocess_exec(
+            str(CLIENT), "--terminal", *(["--pin-stdin"] if pin else []),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW, limit=MAX_OUTPUT,
+        )
+        try:
+            async with asyncio.timeout(45):
+                if pin:
+                    await self.send(pin.encode("ascii"))
+                while True:
+                    message = await self.worker.stderr.readline()
+                    if not message:
+                        raise ConnectionError("连接已结束")
+                    if message.startswith("错误：".encode()):
+                        raise ConnectionError(message.decode(errors="replace").strip())
+                    if message.startswith(b"[SESSION3] "):
+                        event = json.loads(message.split(b" ", 1)[1])
+                        if event["phase"] == "Active":
+                            break
+                        if event["end"]:
+                            raise ConnectionError(event["message"])
+                # SESSION3 Active is emitted after the encrypted PTY confirmation.
+                # A shell may have an empty prompt, so do not wait for a banner.
+                self.stderr_task = asyncio.create_task(discard(self.worker.stderr))
+                await self.send(
+                    b"stty -echo -onlcr && printf '\\036ready\\037' && "
+                    b"exec env HISTFILE=/dev/null PS1= "
+                    b"/bin/bash --noprofile --norc --noediting\r"
+                )
+                await self.worker.stdout.readuntil(b"\x1eready\x1f")
+                # Confirm the replacement shell is actually accepting commands.
+                probe = await self.execute(":", 10)
+                if probe["exit_code"] != 0:
+                    raise ConnectionError("远端 Bash 初始化失败")
+        except BaseException:
+            await self.close()
+            raise
+
+    async def execute(self, command, timeout):
+        if not self.connected():
+            raise ConnectionError("未连接，请先调用 kali_connect")
+        if not 1 <= timeout <= 45:
+            raise ValueError("超时范围为 1 到 45 秒")
+        if not command.strip() or any(ord(c) < 32 or ord(c) == 127 for c in command):
+            raise ValueError("请输入单行命令")
+        token = secrets.token_hex(12)
+        line = (
+            f"printf '\\036{token}\\037'; /bin/bash -c {shlex.quote(command)} </dev/null; "
+            f"printf '\\036{token}:%d\\037' \"$?\"\r"
+        ).encode()
+        if len(line) > 4000:
+            raise ValueError("命令超出终端单行长度限制")
+        try:
+            async with asyncio.timeout(timeout):
+                await self.send(line)
+                await self.worker.stdout.readuntil(b"\x1e" + token.encode() + b"\x1f")
+                data = await self.worker.stdout.readuntil(b"\x1e" + token.encode() + b":")
+                status = await self.worker.stdout.readuntil(b"\x1f")
+                return {"output": data[:-(len(token) + 2)].decode(errors="replace"),
+                        "exit_code": int(status[:-1])}
+        except BaseException:
+            # Never let late output from an interrupted command reach the next call.
+            await self.close()
+            raise
+
+
+terminal = Terminal()
+
+
+@asynccontextmanager
+async def lifespan(_):
+    try:
+        yield {}
+    finally:
+        await terminal.close()
+
+
+app = FastMCP("kali-bt", lifespan=lifespan, log_level="WARNING")
+
+
+@app.tool()
+async def kali_status() -> dict:
+    """查看当前 MCP 终端会话是否已连接。"""
+    async with terminal.lock:
+        return {"connected": terminal.connected()}
+
+
+@app.tool()
+async def kali_connect(pin: str = "") -> dict:
+    """按上位机已保存的设备设置连接远端 Bash。通常无需参数。仅未记住固定码时传入六位 pin，保留前导零。"""
+    async with terminal.lock:
+        try:
+            await terminal.connect(pin)
+        except (TimeoutError, asyncio.IncompleteReadError) as e:
+            raise ConnectionError("终端未就绪，请检查 Kali 端是否选择 Bash 并开启监听") from e
+        return {"connected": True}
+
+
+@app.tool()
+async def kali_run(command: str, timeout: int = 20) -> dict:
+    """在已连接的 Kali 以当前账户运行单行非交互 Bash 命令。每次独立，返回合并输出和退出码。超时或输出超过 64 KiB 时断开。"""
+    async with terminal.lock:
+        try:
+            return await terminal.execute(command, timeout)
+        except TimeoutError as e:
+            raise ConnectionError("命令超时，连接已关闭") from e
+        except asyncio.LimitOverrunError as e:
+            raise ConnectionError("输出超过 64 KiB，连接已关闭") from e
+        except asyncio.IncompleteReadError as e:
+            raise ConnectionError("Kali 终端已断开") from e
+
+
+@app.tool()
+async def kali_disconnect() -> dict:
+    """关闭当前终端会话。下次连接时重新读取上位机的设置。"""
+    async with terminal.lock:
+        await terminal.close()
+        return {"connected": False}
+
+
+if __name__ == "__main__":
+    app.run(transport="stdio")
