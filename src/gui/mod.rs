@@ -396,14 +396,13 @@ impl App {
                 self.pending_wireless_start = false;
                 if self.board().is_none() {
                     self.note("原板卡已移除，已取消启动，请重新选择板卡", true);
-                } else if self.cfg.server && self.board().is_some_and(|b| !b.busy && !b.up) {
+                } else if self.board().is_some_and(|b| b.busy) {
+                    self.note("板卡正在使用，已取消启动，请等上个会话结束后重试", false);
+                } else if self.cfg.server && self.board().is_some_and(|b| !b.up) {
                     self.wait_board();
                     self.note("等待无线链路建立后开始监听", false);
                     self.save_config();
-                } else if self
-                    .board()
-                    .is_some_and(|b| !b.busy && (b.up || self.cfg.server))
-                {
+                } else if ready {
                     self.start_stop(ctx);
                 } else {
                     self.note("无线板卡尚未就绪，请检查后重试", true);
@@ -1959,6 +1958,38 @@ mod tests {
         assert!(app.idle() && app.error);
         assert_eq!(app.cfg.board, "AABBCCDDEEFF");
         assert!(app.status.contains("取消启动"));
+    }
+
+    #[test]
+    fn pending_start_explains_busy_board_without_retrying() {
+        for server in [false, true] {
+            let mut app = App::from_config(Config::default());
+            let mut board = wireless::tests::test_board();
+            app.cfg.wireless = true;
+            app.cfg.server = server;
+            app.cfg.board = board.serial.clone();
+            app.pending_wireless_start = true;
+            let ctx = Context::default();
+            for busy in [true, false] {
+                board.busy = busy;
+                let (tx, rx) = mpsc::channel();
+                app.usb_scan = Some(rx);
+                tx.send(Ok(wireless::Scan {
+                    partial_error: None,
+                    boards: vec![board.clone()],
+                    diagnostics: vec![],
+                }))
+                .unwrap();
+                app.poll_usb(&ctx);
+                assert!(app.idle() && !app.error);
+                assert_eq!(app.info.ready, !busy);
+                if busy {
+                    assert!(app.status.contains("正在使用") && app.status.contains("取消启动"));
+                } else {
+                    assert!(app.status.contains("已就绪"));
+                }
+            }
+        }
     }
 
     #[test]

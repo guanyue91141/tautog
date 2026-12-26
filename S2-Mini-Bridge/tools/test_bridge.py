@@ -140,6 +140,16 @@ class Protocol(unittest.TestCase):
                 bridge.main()
                 output.assert_called_once()
 
+    def test_busy_bridge_does_not_assume_owner(self):
+        dev = Mock()
+        dev.request.return_value = bytes([3, 0, 1, 1]) + bytes(22)
+        with patch.object(bridge, "paths", return_value=["mock"]), patch.object(
+                bridge, "Device", return_value=dev), patch("sys.argv", ["bridge", "recv"]):
+            with self.assertRaisesRegex(OSError, "Wireless bridge is busy"):
+                bridge.main()
+        dev.claim.assert_not_called()
+        dev.close.assert_called_once()
+
     def test_echo_timeout_aborts_claim(self):
         dev = Mock()
         dev.request.return_value = bytes([3, 1, 1, 0]) + bytes(22)

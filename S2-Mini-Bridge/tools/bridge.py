@@ -471,7 +471,7 @@ def main():
             elif args.cmd == "perf":
                 print(performance(dev))
         elif busy:
-            raise OSError("Terminal is using the wireless bridge")
+            raise OSError("Wireless bridge is busy. Wait for the current session to finish and retry.")
         elif not link:
             raise OSError("Wireless link offline")
         elif args.cmd == "send":
