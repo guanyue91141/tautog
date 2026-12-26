@@ -81,6 +81,33 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
                 await adapter.app.call_tool("terminal_run", {"command": "printf bad", "timeout": invalid})
         self.assertEqual((await adapter.terminal_run("printf ok", 1))["output"], "ok")
 
+    async def test_unknown_fields_rejected_before_dispatch(self):
+        tools = {tool.name: tool.inputSchema for tool in await adapter.app.list_tools()}
+        self.assertEqual(len(tools), 4)
+        for name, schema in tools.items():
+            self.assertIs(schema["additionalProperties"], False)
+            args = {"command": "pwd", "timeout_sec": 1} if name == "terminal_run" else {"device": "missing"}
+            with self.subTest(name=name), self.assertRaisesRegex(ToolError, "未知参数"):
+                await adapter.app.call_tool(name, args)
+        self.assertEqual(self.calls, [])
+
+    async def test_connection_and_shell_have_separate_deadlines(self):
+        terminal = adapter.terminal
+        original = terminal.wait_active
+        async def delayed():
+            await original()
+            await asyncio.sleep(0.15)
+        with patch("asyncio.timeout", wraps=asyncio.timeout) as deadlines:
+            await adapter.terminal_connect()
+            self.assertGreater(adapter.CONNECT_WATCHDOG, 3 * 90)
+            self.assertEqual([c.args[0] for c in deadlines.call_args_list[:2]],
+                             [adapter.CONNECT_WATCHDOG, adapter.SHELL_TIMEOUT])
+        await terminal.close()
+        with patch.object(terminal, "wait_active", delayed), patch.object(adapter, "CONNECT_WATCHDOG", 0.05):
+            with self.assertRaisesRegex(ConnectionError, "客户端连接超时"):
+                await adapter.terminal_connect()
+            self.assertFalse(terminal.connected())
+
     async def test_command_limits_and_reconnect(self):
         await adapter.terminal_connect()
         result = await adapter.terminal_run("printf '%065536d' 0")

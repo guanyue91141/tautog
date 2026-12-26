@@ -39,6 +39,10 @@ async def check(live=False, ask_pin=False):
 
             assert not (await call("status"))["connected"]
             if not live:
+                for name, tool in tools.items():
+                    assert tool.inputSchema["additionalProperties"] is False
+                    args = {"command": "pwd", "timeout_sec": 1} if name == "terminal_run" else {"device": "missing"}
+                    await call(name.removeprefix("terminal_"), error="未知参数", **args)
                 # Invalid targets ensure offline tests never open a radio or USB device.
                 cfg = Path(tmp) / "tautog" / "settings.json"
                 cfg.parent.mkdir()

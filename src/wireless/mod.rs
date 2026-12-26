@@ -138,14 +138,31 @@ fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
 
 #[cfg(feature = "gui")]
 pub fn scan(manual: bool) -> io::Result<Scan> {
+    scan_devices(devices()?, manual)
+}
+
+#[cfg(feature = "gui")]
+fn scan_devices<D: Usb>(
+    devices: impl Iterator<Item = io::Result<(Board, D)>>,
+    manual: bool,
+) -> io::Result<Scan> {
     let mut diagnostics = Vec::new();
     let mut found = Vec::new();
     let mut error = None;
-    for item in devices()? {
-        match item {
-            Ok((board, dev)) => {
-                if manual {
-                    let summary = diagnostic_summary(&dev).unwrap_or_else(|e| e.to_string());
+    for item in devices {
+        // A successful STATUS alone cannot establish firmware compatibility.
+        // Never promote a failed diagnostic to a ready board on the next poll.
+        match item.and_then(|(board, dev)| {
+            let summary = if manual {
+                Some(diagnostic_summary(&dev)?)
+            } else {
+                read_diagnostics(&dev)?;
+                None
+            };
+            Ok((board, summary))
+        }) {
+            Ok((board, summary)) => {
+                if let Some(summary) = summary {
                     diagnostics.push((
                         board.serial.clone(),
                         format!("{} {} · {summary}", board.role(), board.serial),
@@ -1045,6 +1062,14 @@ pub mod tests {
             busy: false,
             generation: [7; 16],
         };
+        #[cfg(feature = "gui")]
+        for manual in [true, false] {
+            let scan = scan_devices(
+                std::iter::once(Ok((board.clone(), Diagnostic(data)))),
+                manual,
+            );
+            assert!(matches!(scan, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
         let result = Link::claim(Box::new(Diagnostic(data)), board, 3, false, || Ok(()));
         assert!(matches!(result, Err(e) if e.kind()==io::ErrorKind::InvalidData));
     }

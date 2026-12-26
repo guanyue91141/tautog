@@ -6,7 +6,7 @@ pub struct Info {
     pub suspend: Option<bool>,
     pub ready: bool,
     #[cfg(target_os = "linux")]
-    pub fast: bool,
+    pub fast: Option<bool>,
 }
 
 pub fn cmd(name: &str) -> Command {
@@ -58,6 +58,25 @@ mod os {
                 .env("LC_ALL", "C"),
         )
     }
+    fn fast_state(output: &str) -> Option<bool> {
+        let current = output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("current settings:"))?;
+        Some(
+            current
+                .split_whitespace()
+                .any(|flag| flag == "fast-connectable"),
+        )
+    }
+    #[test]
+    fn fast_state_requires_current_settings() {
+        assert_eq!(fast_state("supported settings: fast-connectable"), None);
+        assert_eq!(fast_state("current settings: powered"), Some(false));
+        assert_eq!(
+            fast_state("  current settings: powered fast-connectable bondable"),
+            Some(true)
+        );
+    }
     pub fn info() -> Info {
         let mut info = Info {
             local: "未发现 hci0".into(),
@@ -92,9 +111,7 @@ mod os {
         let s = ctl(&["show"]).unwrap_or_default();
         info.ready = s.contains("Powered: yes");
         if let Ok(s) = output(cmd("sudo").args(["-n", "/usr/bin/btmgmt", "-i", "hci0", "info"])) {
-            info.fast = s
-                .lines()
-                .any(|l| l.contains("current settings:") && l.contains("fast-connectable"));
+            info.fast = fast_state(&s);
         }
         // BlueZ 5.50 uses paired-devices. Newer releases use devices Paired.
         let list = ctl(&["paired-devices"]).unwrap_or_default();

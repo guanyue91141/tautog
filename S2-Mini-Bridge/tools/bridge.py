@@ -82,7 +82,8 @@ def windows_paths():
     buf = c.create_unicode_buffer(count.value)
     if listing(guid, None, buf, count, 0):
         raise OSError("USB list changed, retry")
-    return [p for p in buf[:].split("\0") if p]
+    return [p for p in buf[:].split("\0")
+            if p.lower().split("#")[1:2] == ["vid_03f0&pid_52b1"]]
 
 
 def sysfs_text(path):

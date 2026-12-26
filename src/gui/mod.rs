@@ -864,10 +864,11 @@ impl App {
             }
             // Invalidate the old saved target as soon as editing makes it
             // unusable. Do not write every intermediate keystroke.
-            if !previous.1.eq_ignore_ascii_case(&self.cfg.mac)
-                && (self.cfg.mac.is_empty()
-                    || crate::address(previous.1.trim()).is_some()
-                    || crate::address(self.cfg.mac.trim()).is_some())
+            if previous.0 != self.cfg.server
+                || !previous.1.eq_ignore_ascii_case(&self.cfg.mac)
+                    && (self.cfg.mac.is_empty()
+                        || crate::address(previous.1.trim()).is_some()
+                        || crate::address(self.cfg.mac.trim()).is_some())
             {
                 self.save_config();
             }
@@ -878,7 +879,12 @@ impl App {
                     .selected_text(SHELLS[self.cfg.shell])
                     .show_ui(ui, |ui| {
                         for (i, title) in SHELLS.iter().enumerate() {
-                            ui.selectable_value(&mut self.cfg.shell, i, *title);
+                            if ui
+                                .selectable_value(&mut self.cfg.shell, i, *title)
+                                .changed()
+                            {
+                                self.save_config();
+                            }
                         }
                     });
                 if self.cfg.wireless {
@@ -886,7 +892,13 @@ impl App {
                     return;
                 }
                 label(ui, "固定配对码 · 断开后自动继续监听");
+                let previous = self.cfg.fixed_code.clone();
                 code_input(ui, &mut self.cfg.fixed_code, "设置 6 位数字配对码");
+                if previous != self.cfg.fixed_code
+                    && (previous.len() == 6 || self.cfg.fixed_code.len() == 6)
+                {
+                    self.save_config();
+                }
             } else if !self.cfg.wireless {
                 ui.horizontal(|ui| {
                     label(ui, "配对码");
@@ -1119,20 +1131,32 @@ impl App {
                         });
                     }
                 } else {
-                    let on = !self.info.fast;
-                    if button(
-                        ui,
-                        if on {
-                            "开启快速连接"
-                        } else {
-                            "关闭快速连接"
-                        },
-                        half,
-                        false,
-                    ) {
-                        self.action(&ctx, move || {
-                            device::fast(on)?;
-                            Ok("快速连接设置已更新".into())
+                    let mut desired = self.info.fast;
+                    ComboBox::from_id_salt("fast_connect")
+                        .width(half)
+                        .selected_text(match desired {
+                            Some(true) => "快速连接 · 开",
+                            Some(false) => "快速连接 · 关",
+                            None => "快速连接 · 未知",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut desired, Some(true), "开启快速连接");
+                            ui.selectable_value(&mut desired, Some(false), "关闭快速连接");
+                        });
+                    if let Some(on) = desired
+                        && desired != self.info.fast
+                    {
+                        self.scan_device(&ctx, move || {
+                            let result = device::fast(on);
+                            let info = device::info();
+                            let result = result.and_then(|()| match info.fast {
+                                Some(actual) if actual != on => {
+                                    Err(io::Error::other("快速连接状态未改变"))
+                                }
+                                None => Ok("快速连接设置已提交，未能读取当前状态".into()),
+                                _ => Ok("快速连接设置已更新".into()),
+                            });
+                            (info, result)
                         });
                     }
                 }
@@ -1328,7 +1352,7 @@ impl App {
                         ui.make_persistent_id(("medium", wireless)),
                         Sense::click(),
                     )
-                    .on_disabled_hover_text("请先断开连接或停止服务")
+                    .on_disabled_hover_text("请等待蓝牙操作完成，并断开连接或停止服务")
                     .on_hover_cursor(if enabled {
                         CursorIcon::PointingHand
                     } else {
@@ -1368,8 +1392,13 @@ impl App {
         });
         next
     }
+    fn can_switch_mode(&self) -> bool {
+        // Keep ownership of the adapter task until it returns, including
+        // time spent in the OS authorization prompt.
+        self.idle() && self.scan.is_none()
+    }
     fn mode_switch(&mut self, ui: &mut Ui) {
-        let next = Self::medium_selector(ui, self.cfg.wireless, self.idle());
+        let next = Self::medium_selector(ui, self.cfg.wireless, self.can_switch_mode());
         if next != self.cfg.wireless {
             self.cfg.wireless = next;
             self.init_mode(ui.ctx());
@@ -1674,6 +1703,19 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_action_blocks_mode_change_until_completion() {
+        let mut app = App::from_config(Config::default());
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        app.begin_scan(rx);
+        assert!(!app.can_switch_mode());
+        tx.send((device::Info::default(), Ok(String::new())))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.can_switch_mode());
+    }
 
     #[test]
     fn unreadable_settings_block_discovery_and_session_startup() {

@@ -20,7 +20,7 @@ const MAX: usize = 8192;
 use crate::proxy::{FRAME_ACK, FRAME_END, FRAME_TERM_WINDOW, PtyInput};
 const S2_PROLOGUE: &[u8] = b"tautog/s2/v3.2";
 const PROTO_TERM: &[u8] = b"terminal";
-const PROTO_MUX: &[u8] = b"tautog/mux/v3";
+const PROTO_MUX: &[u8] = b"tautog/mux/v4";
 
 enum SessionMode {
     Terminal,
@@ -161,13 +161,14 @@ fn mux_upload_term(
     loop {
         match reader.read(&mut plain) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(n) if n != 0 => {
+            Err(e) => return Err(io::Error::new(e.kind(), format!("终端读取失败：{e}"))),
+            Ok(0) if server => return sender.finish_output(STALL),
+            Ok(0) => return Ok(()),
+            Ok(n) => {
                 if !sender.send_terminal(&plain[..n], server.then_some(STALL))? {
                     return Ok(());
                 }
             }
-            _ if server => return sender.finish_output(STALL),
-            _ => return Ok(()),
         }
     }
 }
@@ -285,7 +286,9 @@ fn run_mux<R: Read, W: Write + Send + 'static>(
             }
             kind @ (FRAME_PROXY_OPEN | FRAME_PROXY_OK | FRAME_PROXY_ERR | FRAME_PROXY_DATA
             | FRAME_PROXY_CLOSE | FRAME_PROXY_WINDOW | FRAME_PROXY_EOF) => {
-                hub.handle_frame(kind, &buf[1..n]);
+                if let Err(e) = hub.handle_frame(kind, &buf[1..n]) {
+                    break Err(e);
+                }
             }
             _ => break Err(io::Error::new(io::ErrorKind::InvalidData, "未知的会话消息")),
         }
@@ -624,6 +627,39 @@ pub struct SessionRuntime {
 fn io_failure(e: io::Error) -> Outcome {
     (End::from_io(&e), e.to_string())
 }
+
+fn forward_input(
+    mut source: impl Read,
+    mut dest: impl Write,
+    close: bool,
+    cancel: &Arc<Cancellation>,
+) {
+    let mut buf = [0; 8192];
+    loop {
+        match source.read(&mut buf) {
+            Ok(0) => {
+                if close {
+                    cancel.request_stop();
+                }
+                return;
+            }
+            Ok(n) => {
+                if let Err(e) = dest.write_all(&buf[..n]) {
+                    // The pump drops the read end when a session finishes.
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        cancel.cancel(End::from_io(&e), format!("终端输入写入失败：{e}"));
+                    }
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                cancel.cancel(End::from_io(&e), format!("标准输入读取失败：{e}"));
+                return;
+            }
+        }
+    }
+}
 fn handshake_failure(e: io::Error, server: bool) -> Outcome {
     match e.kind() {
         io::ErrorKind::UnexpectedEof if !server => (
@@ -659,7 +695,7 @@ impl SessionRuntime {
         };
         let listener =
             proxy_listener(self.socks_port).map_err(|e| (End::Configuration, e.to_string()))?;
-        let (input, mut pending) = io::pipe().map_err(io_failure)?;
+        let (input, pending) = io::pipe().map_err(io_failure)?;
         let close = self.exit_on_eof;
         #[cfg(feature = "gui")]
         let close = close && self.stop_pipe.is_none();
@@ -674,12 +710,9 @@ impl SessionRuntime {
         let eof = cancel.clone();
         thread::spawn(move || {
             if server {
-                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                forward_input(io::stdin().lock(), io::sink(), close, &eof);
             } else {
-                let _ = io::copy(&mut io::stdin().lock(), &mut pending);
-            }
-            if close {
-                eof.request_stop()
+                forward_input(io::stdin().lock(), pending, close, &eof);
             }
         });
         emit(
@@ -777,7 +810,7 @@ fn pump<R: Read + Send + 'static, W: Write + Send + 'static>(
     let upload_cancel = cancel.clone();
     thread::spawn(move || {
         if let Err(err) = mux_upload_term(streams.reader, outgoing, kib, server) {
-            upload_cancel.cancel(End::Timeout, err.to_string());
+            upload_cancel.cancel(End::from_io(&err), err.to_string());
         }
     });
     let result = run_mux(link, writer, key, sender, hub, output, move || stop.stop());
@@ -887,6 +920,43 @@ fn terminal(
 mod tests {
     use super::*;
     use std::net::TcpStream;
+
+    #[test]
+    fn terminal_read_failure_does_not_send_normal_end() {
+        struct Failing(bool);
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Err(io::Error::other("read fault"))
+            }
+        }
+        for server in [false, true] {
+            let cancel = Arc::new(Cancellation::default());
+            forward_input(Failing(true), io::sink(), server, &cancel);
+            assert_eq!(cancel.first.get().unwrap().0, End::Transport);
+            let sender = MuxSender::new();
+            let err = mux_upload_term(Failing(true), sender.clone(), 1, server).unwrap_err();
+            assert_eq!(End::from_io(&err), End::Transport);
+            assert!(err.to_string().contains("read fault"));
+            assert!(!sender.finishing());
+            mux_upload_term(io::empty(), sender.clone(), 1, server).unwrap();
+            assert_eq!(sender.finishing(), server);
+        }
+    }
+    #[test]
+    fn input_pipe_teardown_is_distinct_from_stdin_eof() {
+        let cancel = Arc::new(Cancellation::default());
+        let (r, w) = io::pipe().unwrap();
+        drop(r);
+        forward_input(&b"x"[..], w, true, &cancel);
+        assert!(cancel.first.get().is_none());
+        forward_input(io::empty(), io::sink(), false, &cancel);
+        assert!(cancel.first.get().is_none());
+        forward_input(io::empty(), io::sink(), true, &cancel);
+        assert_eq!(cancel.first.get().unwrap().0, End::Stopped);
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn disconnect_never_submits_unfinished_line() {
@@ -1370,6 +1440,37 @@ mod tests {
             Ok(())
         });
         assert!(cancel.first.get().is_none());
+    }
+
+    #[test]
+    fn malformed_proxy_frame_ends_session_with_protocol_error() {
+        let [(mut client, ck), (mut server, sk)] = wireless::tests::pair(42);
+        let job = thread::spawn(move || {
+            let (key, _) = noise(&mut server, &*sk, S2_PROLOGUE, true, true).unwrap();
+            let conn = Connection::S2(server);
+            let cancel = Arc::new(Cancellation::default());
+            cancel.install(&conn).unwrap();
+            let (reader, _keep) = io::pipe().unwrap();
+            let result = pump(
+                conn,
+                key,
+                1,
+                Some(true),
+                Streams {
+                    reader,
+                    writer: io::sink(),
+                    listener: None,
+                },
+                &cancel,
+                true,
+            );
+            cancel.detach();
+            result
+        });
+        let (key, _) = noise(&mut client, &*ck, S2_PROLOGUE, false, true).unwrap();
+        send_record(&mut client, &key, &[FRAME_PROXY_CLOSE, 1]).unwrap();
+        let err = job.join().unwrap().unwrap_err();
+        assert_eq!(End::from_io(&err), End::Protocol);
     }
 
     #[test]

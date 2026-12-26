@@ -42,8 +42,23 @@ pub(super) fn paths() -> io::Result<Vec<String>> {
     Ok(buf
         .split(|w| *w == 0)
         .filter_map(|s| String::from_utf16(s).ok())
-        .filter(|p| p.to_ascii_lowercase().contains("vid_03f0&pid_52b1"))
+        .filter(|path| is_bridge(path))
         .collect())
+}
+
+fn is_bridge(path: &str) -> bool {
+    path.split('#')
+        .nth(1)
+        .is_some_and(|id| id.eq_ignore_ascii_case("vid_03f0&pid_52b1"))
+}
+
+#[test]
+fn bridge_hardware_id_is_exact() {
+    let path = r"\\?\USB#VID_03F0&PID_52B1#AABBCCDDEEFF#{guid}";
+    assert!(is_bridge(path));
+    assert!(!is_bridge(&path.replace("03F0", "FFFF")));
+    assert!(!is_bridge(&path.replace("52B1", "52B10")));
+    assert!(!is_bridge("missing"));
 }
 
 // The buffer and OVERLAPPED have stable heap addresses until completion.

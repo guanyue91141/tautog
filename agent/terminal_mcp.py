@@ -11,11 +11,16 @@ from typing import Annotated
 
 import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 
 CLIENT = Path(__file__).with_name("bt-ssh.exe")
 MAX_OUTPUT = 65536
 CLOSE_TIMEOUT = 3.5
+# Rust enforces the saved limit separately for transport, authentication
+# and PTY confirmation. Leave extra time for USB discovery and sync.
+CONNECT_WATCHDOG = 3 * 90 + 30
+SHELL_TIMEOUT = 45
 END_REASONS = (
     "Stopped", "Peer", "Shell", "Missing", "Transport", "Timeout", "Authentication",
     "Permission", "Protocol", "ShellFailed", "Configuration", "Worker",
@@ -105,10 +110,14 @@ class Terminal:
             creationflags=subprocess.CREATE_NO_WINDOW, limit=MAX_OUTPUT,
         )
         try:
-            async with asyncio.timeout(45):
-                if pin:
-                    await self.send(pin.encode("ascii"))
-                await self.wait_active()
+            try:
+                async with asyncio.timeout(CONNECT_WATCHDOG):
+                    if pin:
+                        await self.send(pin.encode("ascii"))
+                    await self.wait_active()
+            except TimeoutError as exc:
+                raise ConnectionError("客户端连接超时，请检查设备与服务端状态") from exc
+            async with asyncio.timeout(SHELL_TIMEOUT):
                 # SESSION3 Active is emitted after the encrypted PTY confirmation.
                 # A shell may have an empty prompt, so do not wait for a banner.
                 self.stderr_task = asyncio.create_task(discard(self.worker.stderr))
@@ -194,7 +203,27 @@ async def lifespan(_):
         await terminal.close()
 
 
-app = FastMCP("tautog", lifespan=lifespan, log_level="WARNING")
+class TerminalServer(FastMCP):
+    async def list_tools(self):
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(self, name, arguments):
+        # FastMCP disables protocol-side JSON Schema validation. Enforce the
+        # advertised keys here, before argument conversion or session changes.
+        if not isinstance(arguments, dict):
+            raise ToolError("工具参数必须是对象")
+        for tool in await self.list_tools():
+            if tool.name == name:
+                if arguments.keys() - tool.inputSchema["properties"].keys():
+                    raise ToolError("未知参数，请按当前工具定义调用")
+                return await super().call_tool(name, arguments)
+        raise ToolError("未知工具")
+
+
+app = TerminalServer("tautog", lifespan=lifespan, log_level="WARNING")
 
 
 @app.tool()

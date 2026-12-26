@@ -7,6 +7,22 @@ from unittest.mock import patch, Mock
 
 
 class Protocol(unittest.TestCase):
+    def test_windows_paths_check_hardware_id(self):
+        good = r"\\?\USB#VID_03F0&PID_52B1#1234#{guid}"
+        paths = [good.replace("03F0", "0001"), good.replace("52B1", "52B10"), good]
+        listing = "\0".join(paths) + "\0\0"
+
+        def size(count, *_):
+            count._obj.value = len(listing)
+            return 0
+
+        def fill(guid, device, buf, *_):
+            buf[:] = listing
+            return 0
+
+        with patch.object(ctypes, "WinDLL", create=True), patch.object(bridge, "api", side_effect=[size, fill]):
+            self.assertEqual(bridge.windows_paths(), [good])
+
     def test_linux_bulk_lengths(self):
         dev = object.__new__(bridge.Device)
         dev.fd, dev.bulk_ioc = 1, 2

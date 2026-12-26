@@ -28,6 +28,9 @@ pub const FRAME_TERM_WINDOW: u8 = 11;
 
 pub const STATS_PREFIX: &str = "[STATS3] ";
 
+type StreamId = u64;
+const ID_BYTES: usize = size_of::<StreamId>();
+const PROXY_HEADER: usize = 1 + ID_BYTES;
 const MAX_STREAMS: usize = 32;
 const HIGH_LIMIT: usize = 128;
 const LOW_LIMIT: usize = 512;
@@ -146,8 +149,8 @@ struct QueueInner {
     term_credit: usize,
     pending_credit: usize,
     high: VecDeque<Vec<u8>>,
-    low: HashMap<u16, VecDeque<Vec<u8>>>,
-    order: VecDeque<u16>,
+    low: HashMap<StreamId, VecDeque<Vec<u8>>>,
+    order: VecDeque<StreamId>,
 }
 
 impl QueueInner {
@@ -301,8 +304,8 @@ impl MuxSender {
         self.send_terminal(data, None).unwrap()
     }
 
-    pub fn send_proxy_data(&self, id: u16, data: &[u8]) -> bool {
-        let mut frame = Vec::with_capacity(3 + data.len());
+    pub fn send_proxy_data(&self, id: StreamId, data: &[u8]) -> bool {
+        let mut frame = Vec::with_capacity(PROXY_HEADER + data.len());
         frame.push(FRAME_PROXY_DATA);
         frame.extend_from_slice(&id.to_be_bytes());
         frame.extend_from_slice(data);
@@ -327,16 +330,16 @@ impl MuxSender {
         true
     }
 
-    pub fn send_ctrl(&self, kind: u8, id: u16) -> bool {
-        let mut frame = Vec::with_capacity(3);
+    pub fn send_ctrl(&self, kind: u8, id: StreamId) -> bool {
+        let mut frame = Vec::with_capacity(PROXY_HEADER);
         frame.push(kind);
         frame.extend_from_slice(&id.to_be_bytes());
         self.send_high(frame)
     }
 
     /// Queue EOF behind pending data frames for the same stream so clean half-close never truncates data.
-    pub fn send_eof(&self, id: u16) -> bool {
-        let mut frame = Vec::with_capacity(3);
+    pub fn send_eof(&self, id: StreamId) -> bool {
+        let mut frame = Vec::with_capacity(PROXY_HEADER);
         frame.push(FRAME_PROXY_EOF);
         frame.extend_from_slice(&id.to_be_bytes());
         let (lock, cv) = &*self.inner;
@@ -360,28 +363,31 @@ impl MuxSender {
         true
     }
 
-    pub fn send_err(&self, id: u16, rep: u8) -> bool {
-        let [hi, lo] = id.to_be_bytes();
-        self.send_high(vec![FRAME_PROXY_ERR, hi, lo, rep])
+    pub fn send_err(&self, id: StreamId, rep: u8) -> bool {
+        let mut frame = Vec::with_capacity(PROXY_HEADER + 1);
+        frame.push(FRAME_PROXY_ERR);
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.push(rep);
+        self.send_high(frame)
     }
 
-    pub fn send_ok(&self, id: u16, bound: &[u8]) -> bool {
-        let mut frame = Vec::with_capacity(3 + bound.len());
+    pub fn send_ok(&self, id: StreamId, bound: &[u8]) -> bool {
+        let mut frame = Vec::with_capacity(PROXY_HEADER + bound.len());
         frame.push(FRAME_PROXY_OK);
         frame.extend_from_slice(&id.to_be_bytes());
         frame.extend_from_slice(bound);
         self.send_high(frame)
     }
 
-    pub fn send_window(&self, id: u16, credit: u32) -> bool {
-        let mut frame = Vec::with_capacity(7);
+    pub fn send_window(&self, id: StreamId, credit: u32) -> bool {
+        let mut frame = Vec::with_capacity(PROXY_HEADER + 4);
         frame.push(FRAME_PROXY_WINDOW);
         frame.extend_from_slice(&id.to_be_bytes());
         frame.extend_from_slice(&credit.to_be_bytes());
         self.send_high(frame)
     }
 
-    pub fn drop_stream(&self, id: u16) {
+    pub fn drop_stream(&self, id: StreamId) {
         let (lock, cv) = &*self.inner;
         let mut q = lock.lock().unwrap();
         q.low.remove(&id);
@@ -695,8 +701,8 @@ struct HubInner {
     handshakes: HashMap<SocketAddr, TcpStream>,
 
     closed: bool,
-    next_id: u16,
-    streams: HashMap<u16, Arc<StreamHandle>>,
+    next_id: StreamId,
+    streams: HashMap<StreamId, Arc<StreamHandle>>,
 }
 
 #[derive(Clone)]
@@ -707,6 +713,7 @@ pub struct ProxyHub {
     allow_proxy: bool,
     server: bool,
     proxy_chunk: usize,
+    open_order: Arc<Mutex<()>>,
 }
 
 impl ProxyHub {
@@ -732,32 +739,36 @@ impl ProxyHub {
             allow_proxy,
             server,
             proxy_chunk,
+            open_order: Arc::default(),
         }
     }
 
-    fn alloc_client_stream(&self) -> Option<(u16, Arc<StreamHandle>, mpsc::Receiver<OpenResult>)> {
+    fn alloc_client_stream(
+        &self,
+    ) -> Option<(StreamId, Arc<StreamHandle>, mpsc::Receiver<OpenResult>)> {
         let mut h = self.inner.lock().unwrap();
         if h.closed || h.streams.len() >= MAX_STREAMS {
             return None;
         }
-        for _ in 0..u16::MAX {
-            let id = h.next_id;
-            h.next_id = h.next_id.wrapping_add(1).max(1);
-            if id != 0 && !h.streams.contains_key(&id) {
-                let (tx, rx) = mpsc::channel();
-                let handle = StreamHandle::new(self.stats.clone(), Some(tx));
-                h.streams.insert(id, handle.clone());
-                self.stats.active.fetch_add(1, Ordering::Relaxed);
-                self.stats.total.fetch_add(1, Ordering::Relaxed);
-                return Some((id, handle, rx));
-            }
-        }
-        None
+        // Never recycle an id within a session. Late dial completions and
+        // already queued frames cannot refer to a newer connection.
+        let id = h.next_id;
+        h.next_id = id.checked_add(1)?;
+        let (tx, rx) = mpsc::channel();
+        let handle = StreamHandle::new(self.stats.clone(), Some(tx));
+        h.streams.insert(id, handle.clone());
+        self.stats.active.fetch_add(1, Ordering::Relaxed);
+        self.stats.total.fetch_add(1, Ordering::Relaxed);
+        Some((id, handle, rx))
     }
 
-    fn register_server_stream(&self, id: u16) -> Option<Arc<StreamHandle>> {
+    fn register_server_stream(&self, id: StreamId) -> Option<Arc<StreamHandle>> {
         let mut h = self.inner.lock().unwrap();
-        if h.closed || h.streams.len() >= MAX_STREAMS || h.streams.contains_key(&id) {
+        if h.closed || id < h.next_id {
+            return None;
+        }
+        h.next_id = id.checked_add(1)?;
+        if h.streams.len() >= MAX_STREAMS {
             return None;
         }
         let handle = StreamHandle::new(self.stats.clone(), None);
@@ -767,15 +778,15 @@ impl ProxyHub {
         Some(handle)
     }
 
-    fn get(&self, id: u16) -> Option<Arc<StreamHandle>> {
+    fn get(&self, id: StreamId) -> Option<Arc<StreamHandle>> {
         self.inner.lock().unwrap().streams.get(&id).cloned()
     }
 
-    fn remove_and_close(&self, id: u16, notify_peer: bool) {
+    fn remove_and_close(&self, id: StreamId, notify_peer: bool) {
         self.remove_stream(id, notify_peer, true);
     }
 
-    fn remove_stream(&self, id: u16, notify_peer: bool, drop_queued: bool) {
+    fn remove_stream(&self, id: StreamId, notify_peer: bool, drop_queued: bool) {
         let removed = self.inner.lock().unwrap().streams.remove(&id);
         if let Some(s) = removed {
             if drop_queued {
@@ -806,23 +817,25 @@ impl ProxyHub {
         }
     }
 
-    pub fn handle_frame(&self, kind: u8, payload: &[u8]) {
-        if payload.len() < 2 {
-            return;
+    pub fn handle_frame(&self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        let Some((number, body)) = payload.split_first_chunk::<ID_BYTES>() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "代理帧缺少流号"));
+        };
+        let id = StreamId::from_be_bytes(*number);
+        if id == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "无效代理流号"));
         }
-        let id = u16::from_be_bytes([payload[0], payload[1]]);
-        let body = &payload[2..];
         match kind {
             FRAME_PROXY_OPEN => self.on_open(id, body),
-            FRAME_PROXY_OK => {
+            FRAME_PROXY_OK if is_valid_bound(body) => {
                 if let Some(s) = self.get(id)
                     && let Some(tx) = s.open_tx.lock().unwrap().take()
                 {
                     let _ = tx.send(OpenResult::Ok(body.to_vec()));
                 }
             }
-            FRAME_PROXY_ERR => {
-                let rep = body.first().copied().unwrap_or(0x01);
+            FRAME_PROXY_ERR if matches!(body, [1..=8]) => {
+                let rep = body[0];
                 if let Some(s) = self.get(id) {
                     if let Some(tx) = s.open_tx.lock().unwrap().take() {
                         let _ = tx.send(OpenResult::Err(rep));
@@ -831,10 +844,7 @@ impl ProxyHub {
                     }
                 }
             }
-            FRAME_PROXY_DATA => {
-                if body.is_empty() {
-                    return;
-                }
+            FRAME_PROXY_DATA if (1..=2048).contains(&body.len()) => {
                 if let Some(s) = self.get(id) {
                     let sent = {
                         let guard = s.out_tx.lock().unwrap();
@@ -852,7 +862,7 @@ impl ProxyHub {
                     }
                 }
             }
-            FRAME_PROXY_EOF => {
+            FRAME_PROXY_EOF if body.is_empty() => {
                 if let Some(s) = self.get(id) {
                     let delivered = s
                         .out_tx
@@ -865,22 +875,27 @@ impl ProxyHub {
                     }
                 }
             }
-            FRAME_PROXY_CLOSE => {
+            FRAME_PROXY_CLOSE if body.is_empty() => {
                 self.remove_and_close(id, false);
             }
-            FRAME_PROXY_WINDOW => {
-                if body.len() == 4
-                    && let Some(s) = self.get(id)
-                {
-                    let credit = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            FRAME_PROXY_WINDOW if body.len() == 4 => {
+                let credit = u32::from_be_bytes(body.try_into().unwrap()) as usize;
+                if !(1..=INITIAL_WINDOW).contains(&credit) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "无效代理窗口增量",
+                    ));
+                }
+                if let Some(s) = self.get(id) {
                     s.add_credit(credit);
                 }
             }
-            _ => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "代理帧格式错误")),
         }
+        Ok(())
     }
 
-    fn on_open(&self, id: u16, body: &[u8]) {
+    fn on_open(&self, id: StreamId, body: &[u8]) {
         if !self.server || !self.allow_proxy {
             self.sender.send_err(id, 0x02);
             return;
@@ -931,7 +946,7 @@ impl ProxyHub {
 
     fn spawn_bridge_threads(
         &self,
-        id: u16,
+        id: StreamId,
         handle: Arc<StreamHandle>,
         out_rx: Arc<Inbox>,
         shared_tcp: Arc<TcpStream>,
@@ -1136,6 +1151,9 @@ impl ProxyHub {
         }
 
         // 3. Register the receive queue before OPEN. A server may send data immediately after OK.
+        // Serialize only allocation through OPEN enqueue. Never hold
+        // HubInner while waiting for sender capacity or a dial response.
+        let order = self.open_order.lock().unwrap();
         let Some((id, handle, open_rx)) = self.alloc_client_stream() else {
             let _ = socks_reply(&mut client, 0x01, &[1, 0, 0, 0, 0, 0, 0]);
             return;
@@ -1145,7 +1163,7 @@ impl ProxyHub {
             return;
         };
         let mut client = &*shared_tcp;
-        let mut open_frame = Vec::with_capacity(3 + addr_body.len());
+        let mut open_frame = Vec::with_capacity(PROXY_HEADER + addr_body.len());
         open_frame.push(FRAME_PROXY_OPEN);
         open_frame.extend_from_slice(&id.to_be_bytes());
         open_frame.extend_from_slice(&addr_body);
@@ -1155,15 +1173,11 @@ impl ProxyHub {
             return;
         }
 
+        drop(order);
         // 4. Wait for remote dial result
         match open_rx.recv_timeout(OPEN_TIMEOUT) {
             Ok(OpenResult::Ok(bound)) => {
-                let bound = if is_valid_bound(&bound) {
-                    bound.as_slice()
-                } else {
-                    &[1, 0, 0, 0, 0, 0, 0]
-                };
-                if socks_reply(&mut client, 0x00, bound).is_err() {
+                if socks_reply(&mut client, 0x00, &bound).is_err() {
                     self.remove_and_close(id, true);
                     return;
                 }
@@ -1380,9 +1394,14 @@ mod tests {
         let inbox = Arc::new(Inbox::default());
         *stream.out_tx.lock().unwrap() = Some(inbox.clone());
         for n in 0..INITIAL_WINDOW {
-            hub.handle_frame(FRAME_PROXY_DATA, &[0, 1, n as u8]);
+            hub.handle_frame(
+                FRAME_PROXY_DATA,
+                &[&1u64.to_be_bytes()[..], &[n as u8]].concat(),
+            )
+            .unwrap();
         }
-        hub.handle_frame(FRAME_PROXY_EOF, &[0, 1]);
+        hub.handle_frame(FRAME_PROXY_EOF, &1u64.to_be_bytes())
+            .unwrap();
         assert!(!stream.is_closed());
         let OutMsg::Data(bytes) = inbox.recv() else {
             panic!()
@@ -1412,11 +1431,15 @@ mod tests {
         app.write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
             .unwrap();
         let open = sender.recv_next().unwrap();
-        let id = &open[1..3];
-        let stream = hub.get(u16::from_be_bytes([id[0], id[1]])).unwrap();
+        let id = &open[1..PROXY_HEADER];
+        let stream = hub
+            .get(StreamId::from_be_bytes(id.try_into().unwrap()))
+            .unwrap();
         assert!(stream.out_tx.lock().unwrap().is_some());
-        hub.handle_frame(FRAME_PROXY_OK, &[id, &[1, 127, 0, 0, 1, 0, 80]].concat());
-        hub.handle_frame(FRAME_PROXY_DATA, &[id, b"hello"].concat());
+        hub.handle_frame(FRAME_PROXY_OK, &[id, &[1, 127, 0, 0, 1, 0, 80]].concat())
+            .unwrap();
+        hub.handle_frame(FRAME_PROXY_DATA, &[id, b"hello"].concat())
+            .unwrap();
         let mut response = [0; 17];
         app.read_exact(&mut response).unwrap();
         assert_eq!(&response[..12], &[5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 80]);
@@ -1427,11 +1450,113 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_open_frames_are_ordered_before_dial_results() {
+        const N: usize = 8;
+        let sender = MuxSender::new();
+        let hub = ProxyHub::new(sender.clone(), Arc::new(Stats::default()), true, false, 8);
+        let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut clients = Vec::new();
+        let mut handlers = Vec::new();
+        let start = Arc::new(std::sync::Barrier::new(N));
+        for _ in 0..N {
+            let mut client = TcpStream::connect(socket.local_addr().unwrap()).unwrap();
+            let peer = socket.accept().unwrap().0;
+            client
+                .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+                .unwrap();
+            clients.push(client);
+            let hub = hub.clone();
+            let start = start.clone();
+            handlers.push(thread::spawn(move || {
+                start.wait();
+                hub.handle_socks_client(peer);
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.inner.0.lock().unwrap().high.len() < N {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        for i in 1..=N as StreamId {
+            let frame = sender.recv_next().unwrap();
+            assert_eq!(frame[0], FRAME_PROXY_OPEN);
+            assert_eq!(&frame[1..PROXY_HEADER], &i.to_be_bytes());
+        }
+        hub.close_all();
+        for handler in handlers {
+            handler.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_proxy_frames_never_change_a_live_stream() {
+        let hub = ProxyHub::new(MuxSender::new(), Arc::new(Stats::default()), true, false, 8);
+        let (id, stream, result) = hub.alloc_client_stream().unwrap();
+        for (kind, body) in [
+            (FRAME_PROXY_CLOSE, &[1][..]),
+            (FRAME_PROXY_EOF, &[0]),
+            (FRAME_PROXY_DATA, &[]),
+            (FRAME_PROXY_ERR, &[]),
+            (FRAME_PROXY_ERR, &[0]),
+            (FRAME_PROXY_ERR, &[1, 2]),
+            (FRAME_PROXY_OK, &[4, 1]),
+            (FRAME_PROXY_WINDOW, &[0, 1]),
+            (FRAME_PROXY_WINDOW, &[0; 4]),
+            (FRAME_PROXY_WINDOW, &[255; 4]),
+        ] {
+            let payload = [&id.to_be_bytes()[..], body].concat();
+            assert_eq!(
+                hub.handle_frame(kind, &payload).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(!stream.is_closed());
+            assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+        hub.close_all();
+    }
+
+    #[test]
+    fn stream_ids_never_alias_late_completions() {
+        let client = ProxyHub::new(MuxSender::new(), Arc::new(Stats::default()), true, false, 8);
+        let server = ProxyHub::new(MuxSender::new(), Arc::new(Stats::default()), true, true, 8);
+        client.inner.lock().unwrap().next_id = 65535;
+        let (old, _, _) = client.alloc_client_stream().unwrap();
+        let pending = server.register_server_stream(old).unwrap();
+        client.remove_and_close(old, false);
+        server.remove_and_close(old, false);
+        assert!(pending.is_closed());
+        let (new, current, _) = client.alloc_client_stream().unwrap();
+        assert_eq!(new, 65536);
+        let active = server.register_server_stream(new).unwrap();
+        assert!(server.register_server_stream(old).is_none());
+        server.remove_and_close(old, false);
+        client
+            .handle_frame(FRAME_PROXY_CLOSE, &old.to_be_bytes())
+            .unwrap();
+        assert!(!current.is_closed() && !active.is_closed());
+        assert!(client.handle_frame(FRAME_PROXY_CLOSE, &[1, 2]).is_err());
+        assert!(
+            client
+                .handle_frame(FRAME_PROXY_CLOSE, &[0; ID_BYTES])
+                .is_err()
+        );
+        client.inner.lock().unwrap().next_id = StreamId::MAX;
+        assert!(client.alloc_client_stream().is_none());
+        assert!(server.register_server_stream(StreamId::MAX).is_none());
+        server.close_all();
+        client.close_all();
+    }
+
+    #[test]
     fn client_rejects_reverse_opens_even_with_proxy_enabled() {
         let sender = MuxSender::new();
         let hub = ProxyHub::new(sender.clone(), Arc::new(Stats::default()), true, false, 8);
-        hub.handle_frame(FRAME_PROXY_OPEN, &[0, 1]);
-        assert_eq!(sender.recv_next().unwrap(), [FRAME_PROXY_ERR, 0, 1, 2]);
+        hub.handle_frame(FRAME_PROXY_OPEN, &1u64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            sender.recv_next().unwrap(),
+            [FRAME_PROXY_ERR, 0, 0, 0, 0, 0, 0, 0, 1, 2]
+        );
     }
 
     #[test]
@@ -1449,7 +1574,23 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         hub.clone().serve_socks_listener(listener).unwrap();
         hub.close_all();
-        assert!(TcpListener::bind(addr).is_ok());
+        assert!(hub.inner.lock().unwrap().listener.is_none());
+        // Parallel PTY tests fork before exec. During that interval even a
+        // CLOEXEC socket may still be referenced by the child on Linux.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match TcpListener::bind(addr) {
+                Ok(_) => break,
+                Err(e)
+                    if cfg!(target_os = "linux")
+                        && e.kind() == io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("listener {addr} not released: {e}"),
+            }
+        }
     }
 
     #[test]
@@ -1460,9 +1601,9 @@ mod tests {
         assert!(sender.send_proxy_data(2, b"b1"));
         assert!(sender.send_term(b"key"));
         assert_eq!(sender.recv_next().unwrap(), b"\x01key");
-        assert_eq!(sender.recv_next().unwrap(), b"\x05\x00\x01a1");
-        assert_eq!(sender.recv_next().unwrap(), b"\x05\x00\x02b1");
-        assert_eq!(sender.recv_next().unwrap(), b"\x05\x00\x01a2");
+        assert_eq!(sender.recv_next().unwrap(), b"\x05\0\0\0\0\0\0\0\x01a1");
+        assert_eq!(sender.recv_next().unwrap(), b"\x05\0\0\0\0\0\0\0\x02b1");
+        assert_eq!(sender.recv_next().unwrap(), b"\x05\0\0\0\0\0\0\0\x01a2");
     }
 
     #[test]
