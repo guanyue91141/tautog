@@ -16,18 +16,16 @@ stubs = r"""
 enum { WIFI_SECOND_CHAN_NONE, WIFI_SECOND_CHAN_ABOVE, WIFI_SECOND_CHAN_BELOW };
 typedef struct {int primary, second, rssi;} wifi_ap_record_t;
 typedef int esp_event_base_t, esp_err_t, portMUX_TYPE;
-typedef uint32_t TickType_t;
 enum { WIFI_EVENT_STA_START, WIFI_EVENT_STA_CONNECTED, WIFI_EVENT_STA_DISCONNECTED };
 enum { ESP_OK, ESP_ERR_WIFI_CONN, ESP_FAIL };
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
 #define portEXIT_CRITICAL(p) ((void)(p))
 #define diag_add(...) ((void)0)
-#define pdMS_TO_TICKS(n) (n)
-static TickType_t now;
+static int64_t now;
 static unsigned calls;
 static esp_err_t result;
-static TickType_t xTaskGetTickCount(void) { return now; }
+static int64_t esp_timer_get_time(void) { return now * 1000; }
 static esp_err_t esp_wifi_connect(void) { ++calls; return result; }
 """
 test = r"""
@@ -70,6 +68,19 @@ int main(void) {
     assert(poll_station() < 0 && calls == 3);
     ++now;
     assert(poll_station() < 0 && calls == 4);
+    // While USB is suspended the task may not poll for weeks.
+    wifi_event(NULL, 0, WIFI_EVENT_STA_DISCONNECTED, NULL);
+    now += 25LL * 86400000;
+    result = ESP_FAIL;
+    assert(poll_station() < 0 && calls == 5);
+    now += 2999;
+    assert(poll_station() < 0 && calls == 5);
+    ++now;
+    assert(poll_station() < 0 && calls == 6);
+    now += 100LL * 86400000;
+    result = ESP_OK;
+    assert(poll_station() < 0 && calls == 7);
+    assert(poll_station() < 0 && calls == 7);
     return 0;
 }
 """
@@ -79,4 +90,4 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=stubs + scoring + events + "static int poll_station(void) {\n" + retry.replace("return false;", "return -1;") + test,
                    text=True, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
-    print("Station retry and tick wrap OK")
+    print("Station retry, 32-bit boundary and long USB suspension OK")

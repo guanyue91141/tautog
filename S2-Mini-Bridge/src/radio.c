@@ -1,5 +1,6 @@
 #include <assert.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_event.h"
@@ -17,31 +18,37 @@ static esp_netif_t *network;
 static portMUX_TYPE wifi_guard = portMUX_INITIALIZER_UNLOCKED;
 static bool sta_associated;
 static bool sta_connecting;
-static TickType_t sta_next_retry;
-static uint32_t sta_backoff_ms = 1000;
+// USB suspension can stop polling beyond half a 32-bit tick cycle.
+static int64_t retry_at_us;
+static unsigned backoff_s = 1;
+
+// Caller owns wifi_guard. Both failure paths use the same retry clock.
+static void defer_retry(void)
+{
+    sta_connecting = false;
+    retry_at_us = esp_timer_get_time() + backoff_s * 1000000;
+    if (backoff_s < 3) ++backoff_s;
+}
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     (void)base;
     (void)data;
-    TickType_t now = xTaskGetTickCount();
     portENTER_CRITICAL(&wifi_guard);
     if (id == WIFI_EVENT_STA_START) {
         sta_associated = false;
         sta_connecting = false;
-        sta_backoff_ms = 1000;
-        sta_next_retry = now;
+        backoff_s = 1;
+        retry_at_us = 0;
     } else if (id == WIFI_EVENT_STA_CONNECTED) {
         sta_associated = true;
         sta_connecting = false;
-        sta_backoff_ms = 1000;
+        backoff_s = 1;
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         diag_add(WIFI_LOST, 1);
         sta_associated = false;
-        sta_connecting = false;
-        sta_next_retry = now + pdMS_TO_TICKS(sta_backoff_ms);
-        if (sta_backoff_ms < 3000) sta_backoff_ms += 1000;
+        defer_retry();
     }
     portEXIT_CRITICAL(&wifi_guard);
 }
@@ -159,10 +166,9 @@ bool station_ready(uint32_t *gateway)
     wifi_ap_record_t ap;
     bool associated = false;
     bool should_connect = false;
-    TickType_t now = xTaskGetTickCount();
     portENTER_CRITICAL(&wifi_guard);
     associated = sta_associated;
-    if (!sta_associated && !sta_connecting && (int32_t)(now - sta_next_retry) >= 0) {
+    if (!sta_associated && !sta_connecting && esp_timer_get_time() >= retry_at_us) {
         sta_connecting = true;
         should_connect = true;
     }
@@ -172,11 +178,7 @@ bool station_ready(uint32_t *gateway)
         if (err != ESP_OK) {
             portENTER_CRITICAL(&wifi_guard);
             // A failed request may never produce a DISCONNECTED event.
-            if (sta_connecting) {
-                sta_connecting = false;
-                sta_next_retry = xTaskGetTickCount() + pdMS_TO_TICKS(sta_backoff_ms);
-                if (sta_backoff_ms < 3000) sta_backoff_ms += 1000;
-            }
+            if (sta_connecting) defer_retry();
             portEXIT_CRITICAL(&wifi_guard);
         }
         return false;
