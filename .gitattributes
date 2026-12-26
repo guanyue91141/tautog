@@ -1,0 +1,5 @@
+*.sh text eol=lf
+/交付/tautog-linux-amd64 binary
+/交付/*.exe binary
+S2-Mini-Bridge/src/pair.h -text
+LICENSE text eol=lf

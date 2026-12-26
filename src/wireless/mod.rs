@@ -1,0 +1,972 @@
+//! USB transport for a matched S2 Mini pair. The device keeps the long-term
+//! credential. A host gets only the Noise PSK for this TCP generation.
+use rand::RngCore;
+mod pipeline;
+use std::sync::{Mutex, OnceLock};
+use std::{
+    io::{self, Read, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod os;
+
+// Full-speed bulk packets stay at 64 bytes. Short packets and ZLPs finish
+// a host request early; two requests keep IN armed while the consumer runs.
+const READ_SIZE: usize = 4096;
+type ReadBlock = Box<[u8; READ_SIZE]>;
+
+fn direction(request: u8) -> u8 {
+    if matches!(request, 0x31 | 0x32 | 0x33 | 0x35 | 0x38) {
+        0x41
+    } else {
+        0xc1
+    }
+}
+trait Usb: Send + Sync {
+    fn control(&self, request: u8, value: u16, data: &mut [u8]) -> io::Result<usize>;
+    fn control_exact(&self, request: u8, value: u16, data: &mut [u8]) -> io::Result<()> {
+        let count = self.control(request, value, data)?;
+        if count != data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("USB 控制传输不完整 ({count}/{} 字节)，请重试", data.len()),
+            ));
+        }
+        Ok(())
+    }
+    fn read_block(&self, data: &mut ReadBlock) -> io::Result<usize>;
+    fn write(&self, data: &[u8], timeout_ms: u32) -> io::Result<usize>;
+    fn abort(&self) {}
+    fn summary(&self) -> String {
+        String::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Board {
+    pub serial: String,
+    pub ap: bool,
+    pub up: bool,
+    pub busy: bool,
+    generation: [u8; 16],
+}
+
+impl Board {
+    #[cfg(feature = "gui")]
+    pub fn role(&self) -> &'static str {
+        if self.ap { "AP" } else { "Station" }
+    }
+    fn status(dev: &dyn Usb) -> io::Result<Self> {
+        let mut b = [0; 26];
+        dev.control_exact(0x30, 0, &mut b)?;
+        if b[0] != 3 || b[1..4].iter().any(|&v| v > 1) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "无法读取 S2 V3 状态，请更新两块板的固件",
+            ));
+        }
+        Ok(Self {
+            serial: b[4..10].iter().map(|n| format!("{n:02X}")).collect(),
+            ap: b[1] == 1,
+            up: b[2] == 1,
+            busy: b[3] == 1,
+            generation: b[10..].try_into().unwrap(),
+        })
+    }
+}
+
+fn devices() -> io::Result<impl Iterator<Item = io::Result<(Board, os::Device)>>> {
+    Ok(os::paths()?.into_iter().map(|path| {
+        let dev = os::Device::open(&path)?;
+        Ok((Board::status(&dev)?, dev))
+    }))
+}
+
+#[cfg(feature = "gui")]
+pub struct Scan {
+    pub partial_error: Option<String>,
+    pub boards: Vec<Board>,
+    pub diagnostics: Vec<(String, String)>,
+}
+
+#[cfg(any(feature = "gui", test))]
+fn diagnostic_summary(data: &[u8; 64]) -> Option<String> {
+    let end = data[..16].iter().position(|&b| b == 0)?;
+    let version = std::str::from_utf8(&data[..end]).ok()?;
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let count = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    Some(format!(
+        "固件 {version} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，DMA 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，原因 {}，STA RSSI {}，会话 {}",
+        count(16),
+        count(20),
+        count(24),
+        count(28),
+        count(32),
+        count(36),
+        count(40),
+        count(44),
+        count(48),
+        count(52),
+        count(56) as i32,
+        count(60)
+    ))
+}
+
+#[cfg(feature = "gui")]
+pub fn scan(manual: bool) -> io::Result<Scan> {
+    let mut diagnostics = Vec::new();
+    let mut found = Vec::new();
+    let mut error = None;
+    for item in devices()? {
+        match item {
+            Ok((board, dev)) => {
+                if manual {
+                    let mut data = [0; 64];
+                    let summary = match dev.control(0x34, 0, &mut data) {
+                        Ok(64) => diagnostic_summary(&data),
+                        _ => None,
+                    };
+                    diagnostics.push((
+                        board.serial.clone(),
+                        format!(
+                            "{} {} · {}",
+                            board.role(),
+                            board.serial,
+                            summary.as_deref().unwrap_or("未读取到诊断信息，需 V3 固件")
+                        ),
+                    ));
+                }
+                found.push(board);
+            }
+            Err(e) => error = Some(e),
+        }
+    }
+    if found.is_empty()
+        && let Some(e) = error.take()
+    {
+        return Err(e);
+    }
+    found.sort_by(|a, b| a.serial.cmp(&b.serial));
+    Ok(Scan {
+        partial_error: error.map(|e| e.to_string()),
+        boards: found,
+        diagnostics,
+    })
+}
+
+// Linearize cancellation and errors once. Every waiter observes the same
+// cause, and the one thread doing cleanup uses it to select CLOSE or ABORT.
+enum EndReason {
+    Closed,
+    Fault(pipeline::Fault),
+}
+impl EndReason {
+    fn error(&self) -> io::Error {
+        match self {
+            Self::Closed => io::Error::new(io::ErrorKind::ConnectionReset, "无线会话已关闭"),
+            Self::Fault(fault) => fault.error(),
+        }
+    }
+    fn command(&self) -> u8 {
+        match self {
+            Self::Closed => 0x33,
+            Self::Fault(_) => 0x38,
+        }
+    }
+}
+struct Lease {
+    dev: Box<dyn Usb>,
+    token: [u8; 32],
+    control: Mutex<()>,
+    end: OnceLock<EndReason>,
+    stopped: AtomicBool,
+    timeout_ms: u32,
+}
+impl Lease {
+    fn command(&self, op: u8, value: u16) -> io::Result<()> {
+        let mut token = self.token;
+        self.dev.control_exact(op, value, &mut token)
+    }
+    // Publish errors before unlocking EP0, including foreground setup.
+    fn controlled<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let _guard = self.control.lock().unwrap();
+        self.check()?;
+        let value = operation().map_err(|err| self.map_err(err))?;
+        self.check()?;
+        Ok(value)
+    }
+    fn state(&self, renew: bool) -> io::Result<u8> {
+        self.controlled(|| self.read_state(renew))
+    }
+    fn read_state(&self, renew: bool) -> io::Result<u8> {
+        let mut status = [0; 34];
+        self.dev.control_exact(0x37, 0, &mut status)?;
+        // Stop may be waiting for this same guard. Never renew after a
+        // cancelled state query, even if it returned the previous ACTIVE.
+        self.check()?;
+        if status[..32] != self.token && status[32] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "无线链路已换代",
+            ));
+        }
+        if !(2..=5).contains(&status[32]) {
+            return Err(match status[33] {
+                6 => io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "两端角色冲突，请分别选择客户端与服务端",
+                ),
+                3 => io::Error::new(io::ErrorKind::TimedOut, "板卡心跳过期"),
+                _ => io::Error::new(io::ErrorKind::ConnectionAborted, "无线链路已断开"),
+            });
+        }
+        if renew {
+            self.command(0x32, 0)?;
+        }
+        Ok(status[32])
+    }
+    fn stop(&self) {
+        let reason = self.end.get_or_init(|| EndReason::Closed);
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.dev.abort();
+            let _guard = self.control.lock().unwrap();
+            let _ = self.command(reason.command(), 0);
+        }
+    }
+    fn check(&self) -> io::Result<()> {
+        match self.end.get() {
+            None => Ok(()),
+            Some(reason) => Err(reason.error()),
+        }
+    }
+    fn map_err(&self, err: io::Error) -> io::Error {
+        self.end
+            .get_or_init(|| EndReason::Fault(pipeline::Fault::capture(&err)))
+            .error()
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.stop();
+        let info = self.dev.summary();
+        if !info.is_empty() {
+            eprintln!("{info}");
+        }
+    }
+}
+
+pub struct Link {
+    lease: Arc<Lease>,
+    block: Option<ReadBlock>,
+    start: usize,
+    end: usize,
+}
+pub type Key = Zeroizing<[u8; 32]>;
+
+pub fn valid_serial(serial: &str) -> bool {
+    serial.len() == 12 && serial.bytes().all(|v| v.is_ascii_hexdigit())
+}
+
+impl Link {
+    pub fn open(
+        serial: &str,
+        secs: u8,
+        server: bool,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Self, Key)> {
+        let target = serial.to_ascii_uppercase();
+        let mut error = io::Error::new(
+            io::ErrorKind::NotFound,
+            "未找到选中的无线板卡，请检查 USB 连接",
+        );
+        check()?;
+        let mut candidates = devices()?;
+        loop {
+            check()?;
+            let Some(item) = candidates.next() else { break };
+            match item {
+                Ok((board, dev)) if board.serial == target => {
+                    return Self::claim(Box::new(dev), board, secs, server, check);
+                }
+                Ok(_) => {}
+                // Enumeration errors have no verified serial. Do not turn
+                // another board's bad descriptor into a fatal target error.
+                Err(e) => error = io::Error::new(io::ErrorKind::WouldBlock, e),
+            }
+        }
+        Err(error)
+    }
+
+    fn claim(
+        dev: Box<dyn Usb>,
+        board: Board,
+        secs: u8,
+        server: bool,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Self, Key)> {
+        if !board.up || board.busy {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "等待无线链路就绪或上次会话释放",
+            ));
+        }
+        let mut token = [0u8; 32];
+        token[..16].copy_from_slice(&board.generation);
+        rand::rngs::OsRng.fill_bytes(&mut token[16..]);
+        // A probe can block. Before constructing the RAII owner, cancellation
+        // must leave the current generation completely untouched.
+        check()?;
+        let lease = Arc::new(Lease {
+            dev,
+            token,
+            control: Mutex::new(()),
+            end: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            timeout_ms: u32::from(secs) * 1000,
+        });
+        lease.controlled(|| lease.command(0x31, if server { 2 } else { 1 }))?;
+        check()?;
+        let mut reply = Zeroizing::new([0; 64]);
+        lease.controlled(|| lease.dev.control_exact(0x36, 0, &mut *reply))?;
+        check()?;
+        if reply[..32] != token {
+            return Err(lease.map_err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "无线链路已变化",
+            )));
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&reply[32..]);
+        let weak = Arc::downgrade(&lease);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(750));
+                let Some(lease) = weak.upgrade() else { break };
+                if lease.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                if lease.state(true).is_err() {
+                    lease.stop();
+                    break;
+                }
+            }
+        });
+        Ok((Self::new(lease), key))
+    }
+    fn new(lease: Arc<Lease>) -> Self {
+        Self {
+            lease,
+            block: None,
+            start: 0,
+            end: 0,
+        }
+    }
+    // Only one reader. Duplicates are used for writing and cancellation.
+    pub fn duplicate(&self) -> Self {
+        Self::new(self.lease.clone())
+    }
+    pub fn stop(&self) {
+        self.lease.stop()
+    }
+
+    pub fn synchronize(&mut self) -> io::Result<()> {
+        let mut marker = [0; 36];
+        marker[..4].copy_from_slice(b"S3TX");
+        marker[4..].copy_from_slice(&self.lease.token);
+        self.write_all(&marker)?;
+        marker[..4].copy_from_slice(b"S3RX");
+        self.sync(&marker).map_err(|e| self.lease.map_err(e))?;
+        self.lease.controlled(|| self.lease.command(0x35, 0))
+    }
+    pub fn wait_ready(&self) -> io::Result<()> {
+        while self.lease.state(false)? != 5 {
+            thread::sleep(Duration::from_millis(40));
+        }
+        Ok(())
+    }
+    fn sync(&mut self, marker: &[u8; 36]) -> io::Result<()> {
+        let mut window = [0; 36];
+        self.read_exact(&mut window)?;
+        for _ in 0..=8192 {
+            if &window == marker {
+                return Ok(());
+            }
+            window.rotate_left(1);
+            self.read_exact(&mut window[35..])?;
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidData, "无线同步失败"))
+    }
+}
+impl Read for Link {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.start == self.end {
+            self.lease.check()?;
+            let block = self.block.get_or_insert_with(|| Box::new([0; READ_SIZE]));
+            let n = self
+                .lease
+                .dev
+                .read_block(block)
+                .map_err(|e| self.lease.map_err(e))?;
+            if n > READ_SIZE {
+                return Err(self.lease.map_err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "USB 读取长度异常",
+                )));
+            }
+            self.start = 0;
+            self.end = n;
+        }
+        self.lease.check()?;
+        let n = out.len().min(self.end - self.start);
+        out[..n].copy_from_slice(&self.block.as_ref().unwrap()[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+}
+impl Write for Link {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.lease.check()?;
+        let n = self
+            .lease
+            .dev
+            .write(&data[..data.len().min(8192)], self.lease.timeout_ms)
+            .map_err(|e| self.lease.map_err(e))?;
+        if n > data.len().min(8192) {
+            return Err(self.lease.map_err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "USB 写入长度异常",
+            )));
+        }
+        if n == 0 && !data.is_empty() {
+            return Err(self.lease.map_err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "USB 写入返回零字节",
+            )));
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.lease.check()
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::sync::{
+        Mutex,
+        mpsc::{self, Receiver, Sender},
+    };
+
+    struct Mock {
+        token: Mutex<[u8; 32]>,
+        incoming: Mutex<Receiver<Vec<u8>>>,
+        loopback: Option<Sender<Vec<u8>>>,
+        outgoing: Sender<Vec<u8>>,
+        key: u8,
+        delay: Duration,
+        up: Arc<AtomicBool>,
+    }
+    impl Usb for Mock {
+        fn control(&self, request: u8, owner: u16, data: &mut [u8]) -> io::Result<usize> {
+            match request {
+                0x30 => {
+                    data[..4].copy_from_slice(&[3, 1, self.up.load(Ordering::Acquire) as u8, 0]);
+                    data[4..10].copy_from_slice(&[0, 1, 2, 3, 4, 255]);
+                    data[10..].fill(7);
+                }
+                0x31 => {
+                    assert!(matches!(owner, 1 | 2));
+                    assert_eq!(&data[..16], &[7; 16]);
+                    assert_eq!(direction(request), 0x41);
+                    self.token.lock().unwrap().copy_from_slice(data);
+                }
+                0x36 => {
+                    data[..32].copy_from_slice(&*self.token.lock().unwrap());
+                    data[32..].fill(self.key);
+                }
+                0x37 => {
+                    data[..32].copy_from_slice(&*self.token.lock().unwrap());
+                    data[32] = if self.up.load(Ordering::Acquire) {
+                        5
+                    } else {
+                        0
+                    };
+                }
+                0x32 | 0x35 => {
+                    assert_eq!(data, &*self.token.lock().unwrap());
+                    assert_eq!(direction(request), 0x41);
+                }
+                0x33 | 0x38 => {
+                    self.up.store(false, Ordering::Release);
+                }
+                _ => panic!(),
+            }
+            Ok(data.len())
+        }
+        fn read_block(&self, out: &mut ReadBlock) -> io::Result<usize> {
+            let data = match self
+                .incoming
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(20))
+            {
+                Ok(data) => data,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+            };
+            out[..data.len()].copy_from_slice(&data);
+            Ok(data.len())
+        }
+        fn write(&self, data: &[u8], timeout_ms: u32) -> io::Result<usize> {
+            assert_eq!(timeout_ms, 3000);
+            if data.len() == 36 && data.starts_with(b"S3TX") {
+                assert_eq!(&data[4..], &*self.token.lock().unwrap());
+                let local = self.loopback.as_ref().unwrap();
+                local.send(b"S3R".to_vec()).unwrap();
+                local.send([b"X".as_slice(), &data[4..]].concat()).unwrap();
+                return Ok(36);
+            }
+            if data.len() > 1024 && !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            let n = data.len().min(59);
+            self.outgoing
+                .send(data[..n].to_vec())
+                .map_err(io::Error::other)?;
+            Ok(n)
+        }
+    }
+    #[test]
+    fn cancelling_probe_never_claims_and_cancelled_open_only_releases() {
+        struct Probe(Arc<Mutex<Vec<u8>>>);
+        impl Usb for Probe {
+            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().push(op);
+                if op == 0x30 {
+                    data[..4].copy_from_slice(&[3, 1, 1, 0]);
+                    data[4..].fill(7);
+                }
+                Ok(data.len())
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        for (stop, expected) in [(0x30, vec![0x30]), (0x31, vec![0x30, 0x31, 0x33])] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let dev = Probe(calls.clone());
+            let board = Board::status(&dev).unwrap();
+            let result = Link::claim(Box::new(dev), board, 3, true, || {
+                if calls.lock().unwrap().contains(&stop) {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted));
+            assert_eq!(*calls.lock().unwrap(), expected);
+        }
+    }
+
+    pub fn pair(other_key: u8) -> [(Link, Key); 2] {
+        delayed_pair(other_key, Duration::ZERO)
+    }
+    pub fn delayed_pair(other_key: u8, delay: Duration) -> [(Link, Key); 2] {
+        let (a_tx, a_rx) = mpsc::channel();
+        let (b_tx, b_rx) = mpsc::channel();
+        let up = Arc::new(AtomicBool::new(true));
+        // Bytes left in the hardware endpoint from a previous generation, then a ZLP.
+        for tx in [&a_tx, &b_tx] {
+            tx.send(vec![0xaa; 1024]).unwrap();
+            tx.send(vec![]).unwrap();
+        }
+        [
+            (a_tx.clone(), b_rx, b_tx.clone(), 42, false),
+            (b_tx, a_rx, a_tx, other_key, true),
+        ]
+        .map(|(outgoing, incoming, local, key, server)| {
+            let dev = Mock {
+                token: Mutex::default(),
+                incoming: Mutex::new(incoming),
+                loopback: Some(local),
+                outgoing,
+                key,
+                delay,
+                up: up.clone(),
+            };
+            let board = Board::status(&dev).unwrap();
+            assert_eq!(board.serial, "0001020304FF");
+            let (mut link, key) = Link::claim(Box::new(dev), board, 3, server, || Ok(())).unwrap();
+            link.synchronize().unwrap();
+            link.wait_ready().unwrap();
+            (link, key)
+        })
+    }
+    fn scripted_input(chunks: Vec<Vec<u8>>) -> Link {
+        let (tx, incoming) = mpsc::channel();
+        let (outgoing, _) = mpsc::channel();
+        for chunk in chunks {
+            tx.send(chunk).unwrap();
+        }
+        let dev = Mock {
+            token: Mutex::default(),
+            incoming: Mutex::new(incoming),
+            outgoing,
+            loopback: None,
+            key: 42,
+            delay: Duration::ZERO,
+            up: Arc::new(AtomicBool::new(true)),
+        };
+        Link::new(Arc::new(Lease {
+            dev: Box::new(dev),
+            token: [7; 32],
+            control: Mutex::default(),
+            end: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            timeout_ms: 3000,
+        }))
+    }
+
+    #[test]
+    fn bulk_read_preserves_boundaries_and_zlps() {
+        let data: Vec<_> = (0..1_048_593).map(|n| (n % 251) as u8).collect();
+        for size in [64, 1024, READ_SIZE] {
+            let mut chunks = vec![vec![], vec![3], vec![4; 63], vec![5; 64], vec![]];
+            chunks.extend(data.chunks(size).map(Vec::from));
+            let mut link = scripted_input(chunks);
+            assert_eq!(link.read(&mut []).unwrap(), 0);
+            let mut first = [0; 128];
+            link.read_exact(&mut first).unwrap();
+            assert_eq!(first[0], 3);
+            assert_eq!(first[1..64], [4; 63]);
+            assert_eq!(first[64..], [5; 64]);
+            let mut received = vec![0; data.len()];
+            for chunk in received.chunks_mut(4095) {
+                link.read_exact(chunk).unwrap();
+            }
+            assert_eq!(received, data);
+        }
+    }
+
+    #[test]
+    fn greeting_across_blocks_keeps_tail_until_cancelled() {
+        let mut first = vec![0; READ_SIZE - 8];
+        first.extend_from_slice(&[7; 8]);
+        let mut second = vec![7; 28];
+        second.resize(READ_SIZE, 42);
+        let mut link = scripted_input(vec![first, vec![], second]);
+        link.sync(&[7; 36]).unwrap();
+        let mut buf = [0; 1025];
+        link.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [42; 1025]);
+        link.stop();
+        assert_eq!(
+            link.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn closing_either_end_interrupts_idle_reader() {
+        let [(client, _), (mut server, _)] = pair(42);
+        client.stop();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(server.read_exact(&mut [0; 64]).unwrap_err().kind());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+    #[test]
+    fn probe_preserves_errors_and_interruption_is_not_retried_forever() {
+        struct Broken(io::ErrorKind);
+        impl Usb for Broken {
+            fn control(&self, _: u8, _: u16, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert_eq!(Board::status(&Broken(kind)).unwrap_err().kind(), kind);
+        }
+        let mut link = scripted_input(vec![]);
+        let fault = link.lease.map_err(io::ErrorKind::Interrupted.into());
+        assert_eq!(fault.kind(), io::ErrorKind::ConnectionAborted);
+        link.stop();
+        assert_eq!(link.lease.end.get().unwrap().command(), 0x38);
+        assert_eq!(
+            link.read_exact(&mut [0; 1]).unwrap_err().kind(),
+            fault.kind()
+        );
+        assert_eq!(link.write_all(&[0]).unwrap_err().kind(), fault.kind());
+    }
+
+    #[test]
+    fn lease_stop_during_state_skips_keep_and_releases_once() {
+        struct Blocking {
+            log: Arc<Mutex<Vec<u8>>>,
+            started: Sender<()>,
+            release: Mutex<Receiver<()>>,
+            resume: Sender<()>,
+        }
+        impl Usb for Blocking {
+            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                self.log.lock().unwrap().push(op);
+                if op == 0x37 {
+                    self.started.send(()).unwrap();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                    data[32] = 5;
+                }
+                Ok(data.len())
+            }
+            fn abort(&self) {
+                self.resume.send(()).unwrap();
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        let (started, wait) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lease = Arc::new(Lease {
+            dev: Box::new(Blocking {
+                log: log.clone(),
+                started,
+                resume,
+                release: Mutex::new(release),
+            }),
+            token: [0; 32],
+            control: Mutex::default(),
+            end: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            timeout_ms: 3000,
+        });
+        let check = lease.clone();
+        let job = thread::spawn(move || check.state(true));
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        lease.stop();
+        lease.stop();
+        assert_eq!(
+            job.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(*log.lock().unwrap(), [0x37, 0x33]);
+    }
+
+    #[test]
+    fn failed_foreground_controls_abort_and_keep_first_cause() {
+        struct Probe(u8, Arc<Mutex<Vec<u8>>>);
+        impl Usb for Probe {
+            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                self.1.lock().unwrap().push(op);
+                Ok(data.len() - usize::from(op == self.0))
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        for op in [0x31, 0x36, 0x35, 0x37] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let dev = Box::new(Probe(op, log.clone()));
+            let err = if matches!(op, 0x31 | 0x36) {
+                let board = Board {
+                    serial: "001122334455".into(),
+                    ap: true,
+                    up: true,
+                    busy: false,
+                    generation: [7; 16],
+                };
+                Link::claim(dev, board, 3, true, || Ok(())).err().unwrap()
+            } else {
+                let lease = Arc::new(Lease {
+                    dev,
+                    token: [0; 32],
+                    control: Mutex::default(),
+                    end: OnceLock::new(),
+                    stopped: AtomicBool::new(false),
+                    timeout_ms: 3000,
+                });
+                let link = Link::new(lease);
+                let duplicate = link.duplicate();
+                let err = if op == 0x37 {
+                    link.wait_ready().unwrap_err()
+                } else {
+                    link.lease
+                        .controlled(|| link.lease.command(op, 0))
+                        .unwrap_err()
+                };
+                link.stop();
+                assert_eq!(duplicate.lease.check().unwrap_err().kind(), err.kind());
+                err
+            };
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            let calls = log.lock().unwrap();
+            assert!(calls.ends_with(&[op, 0x38]));
+            assert!(!calls.contains(&0x33));
+        }
+    }
+
+    #[test]
+    fn partial_controls_are_transport_faults() {
+        struct Short;
+        impl Usb for Short {
+            fn control(&self, _: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                Ok(data.len() - 1)
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        for (op, n) in [
+            (0x30, 26),
+            (0x31, 32),
+            (0x32, 32),
+            (0x35, 32),
+            (0x36, 64),
+            (0x37, 34),
+        ] {
+            let err = Short.control_exact(op, 0, &mut vec![0; n]).unwrap_err();
+            let end = crate::lifecycle::End::from_io(&err);
+            assert_eq!(end, crate::lifecycle::End::Transport);
+            #[cfg(feature = "gui")]
+            {
+                let mut state = crate::lifecycle::SessionSupervisor::default();
+                let id = state.start(true);
+                assert!(state.finish(id, end).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn aborted_os_errors_map_to_connection_reset() {
+        struct AbortingUsb {
+            aborted: AtomicBool,
+        }
+        impl Usb for AbortingUsb {
+            fn control(&self, _: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                data.fill(1);
+                Ok(data.len())
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                self.aborted.store(true, Ordering::Release);
+                Err(io::Error::from_raw_os_error(995))
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(995))
+            }
+            fn abort(&self) {
+                self.aborted.store(true, Ordering::Release);
+            }
+        }
+        let lease = Arc::new(Lease {
+            dev: Box::new(AbortingUsb {
+                aborted: AtomicBool::new(false),
+            }),
+            token: [0; 32],
+            control: Mutex::default(),
+            end: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            timeout_ms: 3000,
+        });
+        let mut link = Link::new(lease.clone());
+        assert_eq!(
+            lease.dev.write(b"x", 3000).unwrap_err().raw_os_error(),
+            Some(995)
+        );
+        // After stop(), both read and write normalize ERROR_OPERATION_ABORTED to ConnectionReset.
+        lease.stop();
+        assert_eq!(lease.end.get().unwrap().command(), 0x33);
+        assert_eq!(
+            lease.map_err(io::Error::from_raw_os_error(995)).kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            link.read(&mut [0; 16]).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            link.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+    #[test]
+    fn diagnostics_decode_little_endian_and_reject_bad_versions() {
+        let mut data = [0; 64];
+        assert!(diagnostic_summary(&data).is_none());
+        data[..5].copy_from_slice(b"0.3.2");
+        data[16..20].copy_from_slice(&257u32.to_le_bytes());
+        data[20] = 3;
+        data[24] = 9;
+        data[28] = 4;
+        assert!(
+            diagnostic_summary(&data)
+                .unwrap()
+                .contains("建链 257 次，心跳过期 3 次，USB 满 9 次，TCP 等待 4 次")
+        );
+        data[0] = 10;
+        assert!(diagnostic_summary(&data).is_none());
+    }
+    #[cfg(feature = "gui")]
+    pub fn test_board() -> Board {
+        Board {
+            serial: "001122334455".into(),
+            ap: true,
+            up: true,
+            busy: false,
+            generation: [1; 16],
+        }
+    }
+    #[test]
+    fn valid_serial_accepts_hex_both_cases() {
+        assert!(valid_serial("001122aabbff"));
+        assert!(valid_serial("001122AABBFF"));
+        assert!(!valid_serial("001122AABB"));
+        assert!(!valid_serial("001122AABBFG"));
+    }
+}

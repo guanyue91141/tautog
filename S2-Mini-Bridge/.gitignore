@@ -1,0 +1,9 @@
+.pio/
+.vscode/
+managed_components/
+sdkconfig.*
+!sdkconfig.defaults
+src/pair.public.h
+__pycache__/
+dist/
+*.log

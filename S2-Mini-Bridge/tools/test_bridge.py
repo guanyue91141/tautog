@@ -1,0 +1,167 @@
+import io
+import unittest
+import struct
+import bridge
+import ctypes
+from unittest.mock import patch, Mock
+
+
+class Protocol(unittest.TestCase):
+    def test_linux_bulk_lengths(self):
+        dev = object.__new__(bridge.Device)
+        dev.fd, dev.bulk_ioc = 1, 2
+        payload = bytes(range(251)) * 80
+        wire = io.BytesIO()
+        def ioctl(fd, op, raw):
+            bulk = bridge.Bulk.from_buffer(raw)
+            if bulk.ep == 1:
+                return wire.write(ctypes.string_at(bulk.data, min(4096, bulk.length)))
+            self.assertEqual(bulk.length % 64, 0)
+            block = wire.read(min(63, bulk.length))
+            ctypes.memmove(bulk.data, block, len(block))
+            return len(block)
+        with patch.object(bridge, "fcntl", Mock(ioctl=ioctl), create=True):
+            dev.write(bridge.frame(payload))
+            self.assertEqual(wire.getvalue(), bridge.frame(payload))
+            wire.seek(0)
+            self.assertEqual(bridge.receive(dev), payload)
+
+    def test_round_trip(self):
+        data = [bytes(i % 256 for i in range(n)) for n in
+                (0, 1, 23, 24, 25, 63, 64, 65, 4096, 65536, 1048576)]
+        stream = io.BytesIO(b"".join(map(bridge.frame, data)))
+        for msg in data:
+            self.assertEqual(bridge.receive(stream), msg)
+        self.assertEqual(stream.read(), b"")
+
+    def test_integrity(self):
+        packet = bridge.frame(b"hello")
+        for bad in (packet[:15], packet[:-1], packet[:-1]+b"X", b"oops"+packet[4:],
+                    packet[:4]+struct.pack("<I", 0xffffffff)+packet[8:]):
+            with self.assertRaises(ValueError):
+                bridge.receive(io.BytesIO(bad))
+
+    def test_short_transfers(self):
+        dev = object.__new__(bridge.Device)
+        dev.usb = None
+        wire = io.BytesIO()
+
+        def short_write(handle, ep, data, size, done, overlap):
+            self.assertEqual(ep, 1)
+            done._obj.value = wire.write(data[:min(size, 301)])
+            return 1
+
+        def short_read(handle, ep, buf, size, done, overlap):
+            self.assertEqual(ep, 0x81)
+            block = wire.read(min(31, size))
+            buf[:len(block)] = block
+            done._obj.value = len(block)
+            return 1
+
+        dev.write_pipe, dev.read_pipe = short_write, short_read
+        message = bytes(range(256))*257
+        dev.write(bridge.frame(message))
+        wire.seek(0)
+        self.assertEqual(bridge.receive(dev), message)
+
+    def test_read_only_diagnostics(self):
+        dev = Mock()
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.2", 257, 3, 9, 4, *range(8))
+        self.assertEqual(bridge.diagnostics(dev),
+                         "firmware=0.3.2 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+        dev.request.assert_called_once_with(0xc1, 0x34, length=64)
+        for bad in (bytes(31), bytes(32), b"x" * 32):
+            dev.request.return_value = bad
+            with self.assertRaises(ValueError):
+                bridge.diagnostics(dev)
+
+    def test_initiator_requires_matching_done_even_if_tcp_ended(self):
+        dev = object.__new__(bridge.Device)
+        dev.write = Mock()
+        dev.request = Mock(return_value=bytes(32) + bytes([0, 5]))
+        nonce = bytes(range(16))
+        with patch.object(bridge.secrets, "token_bytes", return_value=nonce):
+            dev.read = io.BytesIO(bridge.frame(b"DONE" + nonce)).read
+            dev.confirm_response()
+            dev.write.assert_called_once_with(bridge.frame(b"ACK" + nonce))
+            for data in (b"", bridge.frame(b"DONE" + nonce[::-1])):
+                dev.read = io.BytesIO(data).read
+                with self.assertRaises((OSError, ValueError)):
+                    dev.confirm_response()
+        dev.request.assert_not_called()
+
+    def test_close_requires_receipt_and_observed_peer_close(self):
+        dev = object.__new__(bridge.Device)
+        dev._owner = bytes(range(32))
+        dev.write = Mock()
+        nonce = bytes(range(16))
+        dev.read = io.BytesIO(bridge.frame(b"ACK" + nonce)).read
+        dev.request = Mock(side_effect=[dev._owner + bytes([5, 5]), bytes(32) + bytes([0, 5])])
+        dev.reply(b"ok")
+        dev.write.assert_called_with(bridge.frame(b"DONE" + nonce))
+        for state in (dev._owner + bytes([0, 3]), bytes(33), bytes(32) + bytes([5, 5])):
+            dev.request = Mock(return_value=state)
+            with self.assertRaises(OSError):
+                dev.wait_peer_close()
+        dev.request = Mock(return_value=dev._owner + bytes([5, 5]))
+        with self.assertRaises(TimeoutError):
+            dev.wait_peer_close(0.01)
+        dev.request = Mock(side_effect=OSError("detached"))
+        with self.assertRaisesRegex(OSError, "detached"):
+            dev.wait_peer_close()
+        dev.read = io.BytesIO(bridge.frame(b"wrong")).read
+        with self.assertRaises(OSError):
+            dev.reply(b"ok")
+
+    def test_result_is_printed_after_release(self):
+        for cmd in (["recv"], ["bench", "1"]):
+            dev = Mock()
+            dev.request.return_value = bytes([3, 1, 1, 0]) + bytes(22)
+            dev.read = io.BytesIO(bridge.frame(b"x")).read
+            with patch.object(bridge, "paths", return_value=["mock"]), patch.object(
+                    bridge, "Device", return_value=dev), patch("sys.argv", ["bridge", *cmd]), \
+                    patch("os.urandom", return_value=b"x"), patch("builtins.print") as output:
+                output.side_effect = lambda _: dev.close.assert_called_once()
+                bridge.main()
+                output.assert_called_once()
+
+    def test_echo_timeout_aborts_claim(self):
+        dev = Mock()
+        dev.request.return_value = bytes([3, 1, 1, 0]) + bytes(22)
+        dev.read = io.BytesIO(bridge.frame(b"echo")).read
+        dev.reply.side_effect = TimeoutError()
+        with patch.object(bridge, "paths", return_value=["mock"]), patch.object(
+                bridge, "Device", return_value=dev), patch("sys.argv", ["bridge", "echo"]):
+            with self.assertRaises(TimeoutError):
+                bridge.main()
+        dev.release.assert_called_once_with(abort=True)
+        dev.close.assert_called_once()
+
+    def test_session_claim_and_release(self):
+        dev = object.__new__(bridge.Device)
+        dev.fd = 1
+        dev.usb = None
+        seen = []
+        gen = bytes(range(16))
+        dev.write = Mock()
+        dev.read = lambda n: b"S3RX" + dev._owner
+
+        def fake_request(kind, op, value=0, length=0):
+            seen.append((kind, op, value, length))
+            if op == 0x37:
+                return gen + dev._owner[16:] + bytes([5 if seen[-2][1]==0x35 else 2, 0])
+            return b""
+
+        dev._request_unlocked = fake_request
+        dev.claim(gen)
+        dev.write.assert_called_once_with(b"S3TX" + dev._owner)
+        dev.release()
+        self.assertEqual(seen[0], (0x41, 0x31, 3, 32))
+        self.assertEqual(seen[-1], (0x41, 0x33, 0, 32))
+        with self.assertRaises(OSError):
+            dev.claim(b"\xff" * 16)
+        self.assertEqual(seen[-1][1], 0x38)
+
+
+if __name__ == "__main__":
+    unittest.main()

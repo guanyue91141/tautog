@@ -1,0 +1,44 @@
+# 从源码构建 Tautog
+
+桌面程序和无线桥固件分别构建。使用蓝牙只需要桌面程序。首次构建需联网下载依赖，可以在另一台开发机上完成，再把程序复制到现场电脑。
+
+## 桌面程序
+
+安装支持 Rust 2024 edition 的近期稳定版 Rust 和对应平台的链接工具。Windows 可用 MSVC 构建工具或与 Rust 工具链匹配的 MinGW。Linux 需要 C 编译器及常用开发工具。图形和蓝牙运行环境见[使用说明](交付/使用说明.md)。
+
+```sh
+git clone https://github.com/guanyue91141/tautog.git
+cd tautog
+cargo test --release --locked
+cargo build --release --locked
+```
+
+Cargo 包名沿用 `bt-ssh`。Windows 产物为 `target/release/bt-ssh.exe`，Linux 产物为 `target/release/bt-ssh`。直接运行即可打开图形界面。自定义了 `CARGO_TARGET_DIR` 时，产物位于该目录的 `release` 子目录。
+
+### Windows 与 Linux 双端发布
+
+在 Windows 安装 PowerShell 7.3 及以上版本、WSL Ubuntu，并分别为 Windows 和 Ubuntu 安装 Rust。在仓库根目录执行以下命令。
+
+```powershell
+./build.ps1
+```
+
+脚本生成 `交付/tautog-windows-amd64.exe` 和 `交付/tautog-linux-amd64`，并打印 SHA-256。只需构建 Linux amd64 时，在原生 x86_64 Linux 或 WSL 中执行 `bash build-linux.sh`。
+
+Linux 发布脚本需要 Bash、curl、sha256sum、dpkg-deb 和系统链接器。脚本从 Debian 归档下载并校验 glibc 和 libgcc，解包到用户缓存，按 glibc 2.28 链接并检查动态依赖。直接运行 Cargo 时使用本机系统库，建议在目标系统验证版本兼容性。
+
+### 开发检查
+
+```sh
+cargo fmt --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --release --locked --no-default-features
+```
+
+完整测试会使用本机伪终端、管道和回环连接。无界面测试可以检查通信层。真机测试另见[测试矩阵](交付/真机测试方案.md)。
+
+## S2 Mini 固件
+
+安装 PlatformIO Core、Python 3 和主机端 GCC。建议将固件工程解压到纯英文短路径。进入 [S2-Mini-Bridge](S2-Mini-Bridge/README.md)，先按说明生成独立配对凭据，再执行 `pio run`，默认同时构建 AP 与 Station。
+
+工程将依赖版本固定在 [platformio.ini](S2-Mini-Bridge/platformio.ini) 与 [dependencies.lock](S2-Mini-Bridge/dependencies.lock)。五个测试脚本和成对打包步骤见[固件构建说明](S2-Mini-Bridge/README.md#从源码用-platformio-构建)。新生成的固件包包含你的配对密码，请保留在本地。

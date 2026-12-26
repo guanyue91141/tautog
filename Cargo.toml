@@ -1,0 +1,32 @@
+[package]
+name = "bt-ssh"
+version = "0.3.3"
+edition = "2024"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:vt100"]
+
+[dependencies]
+portable-pty = "0.9"
+spake2 = "0.4"
+snow = "0.9"
+rand = "0.8"
+zeroize = "1"
+eframe = { version = "0.31.1", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = { version = "0.16", optional = true }
+
+[profile.release]
+strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Bluetooth", "Win32_Networking_WinSock", "Win32_System_Power",
+    "Win32_Devices_Usb", "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Threading",
+] }

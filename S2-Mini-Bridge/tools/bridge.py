@@ -1,0 +1,497 @@
+"""Raw vendor bridge for Windows 10/11 and Debian 10.
+
+Python 3.7 or newer, no third-party packages. The only USB interface is
+class 07, subclass 00, protocol 00. Windows binds WinUSB. Debian 10 opens
+the usbfs node and uses bulk transfers on endpoints 0x01 and 0x81.
+"""
+import argparse
+import array
+import ctypes as c
+import errno
+import hashlib
+import os
+import secrets
+import struct
+import sys
+import threading
+import time
+import uuid
+
+if os.name == "posix":
+    import fcntl
+
+GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
+P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
+HEADER = struct.Struct("<4sI32s")
+LIMIT = 64 * 1024 * 1024
+
+
+def api(lib, name, result, *args):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = result, args
+    return f
+
+
+def require(ok):
+    if not ok:
+        raise c.WinError(c.get_last_error())
+
+
+def ioc(direction, number, size):
+    return (direction << 30) | (size << 16) | (ord("U") << 8) | number
+
+
+class Ctrl(c.Structure):
+    _fields_ = [
+        ("bmRequestType", c.c_uint8),
+        ("bRequest", c.c_uint8),
+        ("wValue", c.c_uint16),
+        ("wIndex", c.c_uint16),
+        ("wLength", c.c_uint16),
+        ("timeout", c.c_uint32),
+        ("data", c.c_void_p),
+    ]
+
+
+class Bulk(c.Structure):
+    _fields_ = [
+        ("ep", c.c_uint),
+        ("length", c.c_uint),
+        ("timeout", c.c_uint),
+        ("data", c.c_void_p),
+    ]
+
+
+def paths():
+    if os.name == "nt":
+        return windows_paths()
+    if os.name == "posix":
+        return linux_paths()
+    raise OSError("This tool supports Windows 10/11 and Debian 10.")
+
+
+def windows_paths():
+    cm = c.WinDLL("cfgmgr32")
+    guid = c.create_string_buffer(GUID.bytes_le)
+    count = U()
+    size = api(cm, "CM_Get_Device_Interface_List_SizeW", U, P, P, P, U)
+    listing = api(cm, "CM_Get_Device_Interface_ListW", U, P, P, P, U, U)
+    if size(c.byref(count), guid, None, 0):
+        raise OSError("Unable to query device list")
+    buf = c.create_unicode_buffer(count.value)
+    if listing(guid, None, buf, count, 0):
+        raise OSError("USB list changed, retry")
+    return [p for p in buf[:].split("\0") if p]
+
+
+def sysfs_text(path):
+    try:
+        with open(path, "r") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def linux_paths():
+    root = "/sys/bus/usb/devices"
+    if not os.path.isdir(root):
+        return []
+    found = []
+    for name in sorted(os.listdir(root)):
+        base = os.path.join(root, name)
+        if sysfs_text(os.path.join(base, "idVendor")).lower() != "03f0":
+            continue
+        if sysfs_text(os.path.join(base, "idProduct")).lower() != "52b1":
+            continue
+        iface = os.path.join(base, name + ":1.0")
+        if sysfs_text(os.path.join(iface, "bInterfaceClass")).lower() not in ("07", "7"):
+            continue
+        if sysfs_text(os.path.join(iface, "bInterfaceSubClass")) not in ("00", "0"):
+            continue
+        if sysfs_text(os.path.join(iface, "bInterfaceProtocol")) not in ("00", "0"):
+            continue
+        try:
+            bus = int(sysfs_text(os.path.join(base, "busnum")))
+            dev = int(sysfs_text(os.path.join(base, "devnum")))
+        except ValueError:
+            continue
+        node = "/dev/bus/usb/%03d/%03d" % (bus, dev)
+        if os.path.exists(node):
+            found.append(node)
+    return found
+
+
+class Device:
+    def __init__(self, path):
+        self.fd = None
+        self.usb = None
+        self.handle = None
+        self._ctrl_lock = threading.Lock()
+        self._owner = 0
+        self._stop = None
+        self._keep_thread = None
+        if os.name == "nt":
+            self._open_windows(path)
+        else:
+            self._open_linux(path)
+
+    def _open_windows(self, path):
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        usb = c.WinDLL("winusb", use_last_error=True)
+        self.close_file = api(kernel, "CloseHandle", U, P)
+        self.free = api(usb, "WinUsb_Free", U, P)
+        create = api(kernel, "CreateFileW", P, c.c_wchar_p, U, U, P, U, U, P)
+        self.handle = create(path, 0xc0000000, 0, None, 3, 0x40000000, None)
+        require(self.handle != P(-1).value)
+        self.usb = P()
+        try:
+            init = api(usb, "WinUsb_Initialize", U, P, P)
+            require(init(self.handle, c.byref(self.usb)))
+            policy = api(usb, "WinUsb_SetPipePolicy", U, P, B, U, U, P)
+            for ep in (0x01, 0x81):
+                require(policy(self.usb, ep, 3, 4, c.byref(U(5000))))
+            self.read_pipe = api(usb, "WinUsb_ReadPipe", U, P, B, P, U, P, P)
+            self.write_pipe = api(usb, "WinUsb_WritePipe", U, P, B, P, U, P, P)
+            self.control = api(usb, "WinUsb_ControlTransfer", U, P, c.c_uint64, P, U, P, P)
+        except Exception:
+            self.close()
+            raise
+
+    def _open_linux(self, path):
+        self.control_ioc = ioc(3, 0, c.sizeof(Ctrl))
+        self.bulk_ioc = ioc(3, 2, c.sizeof(Bulk))
+        self.claim_ioc = ioc(2, 15, c.sizeof(c.c_uint))
+        self.release_ioc = ioc(2, 16, c.sizeof(c.c_uint))
+        try:
+            self.fd = os.open(path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+        except PermissionError:
+            raise OSError("Cannot open %s. On Debian 10 this node is usually root-only." % path)
+        try:
+            fcntl.ioctl(self.fd, self.claim_ioc, array.array("I", [0]))
+        except OSError:
+            os.close(self.fd)
+            self.fd = None
+            raise
+
+    def close(self):
+        self.release()
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, self.release_ioc, array.array("I", [0]))
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+        if self.usb:
+            self.free(self.usb)
+            self.usb = None
+        if self.handle:
+            self.close_file(self.handle)
+            self.handle = None
+
+    def command(self, command, role=0):
+        self.request(0x41, command, value=role, length=32)
+
+    def state(self):
+        data = self.request(0xc1, 0x37, length=34)
+        if data[:32] != self._owner or data[32] not in (2, 3, 4, 5):
+            raise OSError("USB session ended")
+        return data[32]
+
+    def claim(self, generation, initiator=True):
+        if len(generation) != 16:
+            raise ValueError("Expected V3 generation")
+        self._owner = generation + secrets.token_bytes(16)
+        try:
+            self.command(0x31, 3 if initiator else 4)
+            if self.state() != 2:
+                raise OSError("Unexpected claim state")
+            stop = threading.Event()
+            self._stop = stop
+
+            def keepalive():
+                while not stop.wait(0.75):
+                    try:
+                        self.command(0x32)
+                    except OSError:
+                        stop.set()
+                        return
+
+            self._keep_thread = threading.Thread(target=keepalive, daemon=True)
+            self._keep_thread.start()
+            self.write(b"S3TX" + self._owner)
+            marker = b"S3RX" + self._owner
+            window = self.read(len(marker))
+            for _ in range(8193):
+                if window == marker:
+                    break
+                window = window[1:] + self.read(1)
+            else:
+                raise OSError("Stale USB stream")
+            self.command(0x35)
+            deadline = time.monotonic() + 10
+            while self.state() != 5:
+                if stop.wait(0.025) or time.monotonic() >= deadline:
+                    raise TimeoutError("Peer not ready")
+        except Exception:
+            self.release(abort=True)
+            raise
+
+    def confirm_response(self):
+        # A TCP disconnect alone says nothing about delivery of the ACK.
+        receipt = secrets.token_bytes(16)
+        self.write(frame(b"ACK" + receipt))
+        if receive(self) != b"DONE" + receipt:
+            raise OSError("Missing receipt confirmation")
+
+    def reply(self, payload):
+        self.write(frame(payload))
+        ack = receive(self)
+        if len(ack) != 19 or not ack.startswith(b"ACK"):
+            raise OSError("Missing response acknowledgement")
+        self.write(frame(b"DONE" + ack[3:]))
+        # Keep the bridge open until the initiator has had time to read DONE.
+        self.wait_peer_close()
+
+    def wait_peer_close(self, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = self.request(0xc1, 0x37, length=34)
+            if len(data) != 34:
+                raise OSError("Short session status")
+            phase, reason = data[32:]
+            if phase in (0, 1, 6) and reason == 5:
+                return
+            if phase != 5 or data[:32] != self._owner:
+                raise OSError("Unexpected session change during close")
+            time.sleep(0.05)
+        raise TimeoutError("Peer did not close after acknowledgement")
+
+    def release(self, abort=False):
+        stop = getattr(self, "_stop", None)
+        thread = getattr(self, "_keep_thread", None)
+        owner = getattr(self, "_owner", 0)
+        self._stop = None
+        self._keep_thread = None
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        if owner and (self.fd is not None or self.usb):
+            try:
+                self.command(0x38 if abort else 0x33)
+            except OSError:
+                pass
+
+        self._owner = 0
+
+    def _request_unlocked(self, kind, command, value=0, length=0):
+        if self.fd is not None:
+            payload = c.create_string_buffer(self._owner, length) if kind == 0x41 else c.create_string_buffer(length)
+            raw = c.create_string_buffer(c.sizeof(Ctrl))
+            ctrl = c.cast(raw, c.POINTER(Ctrl)).contents
+            ctrl.bmRequestType = kind
+            ctrl.bRequest = command
+            ctrl.wValue = value
+            ctrl.wIndex = 0
+            ctrl.wLength = length
+            ctrl.timeout = 1000
+            ctrl.data = c.addressof(payload) if length else None
+            if fcntl.ioctl(self.fd, self.control_ioc, raw) != length:
+                raise OSError("Short USB control transfer")
+            return payload.raw if length else b""
+        setup = int.from_bytes(struct.pack("<BBHHH", kind, command, value, 0, length), "little")
+        buf = c.create_string_buffer(self._owner, length) if kind == 0x41 else c.create_string_buffer(length)
+        done = U()
+        require(self.control(self.usb, setup, buf, length, c.byref(done), None))
+        if done.value != length:
+            raise OSError("Short USB control transfer")
+        return buf.raw if buf else b""
+
+    def request(self, kind, command, value=0, length=0):
+        lock = getattr(self, "_ctrl_lock", None)
+        if lock is None:
+            return self._request_unlocked(kind, command, value, length)
+        with lock:
+            return self._request_unlocked(kind, command, value, length)
+
+    def _linux_bulk(self, ep, buf, timeout_ms):
+        raw = c.create_string_buffer(c.sizeof(Bulk))
+        bulk = c.cast(raw, c.POINTER(Bulk)).contents
+        bulk.ep = ep
+        bulk.length = len(buf)
+        bulk.timeout = timeout_ms
+        bulk.data = c.addressof(buf)
+        while True:
+            try:
+                return fcntl.ioctl(self.fd, self.bulk_ioc, raw)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                if exc.errno in (errno.ETIMEDOUT, errno.EAGAIN):
+                    return 0
+                raise
+
+    def write(self, data):
+        if getattr(self, "fd", None) is not None:
+            sent = 0
+            while sent < len(data):
+                block = data[sent:sent + 16384]
+                buf = c.create_string_buffer(block, len(block))
+                n = self._linux_bulk(0x01, buf, 5000)
+                if not n:
+                    raise TimeoutError("USB write timed out")
+                sent += n
+            return
+        sent = 0
+        while sent < len(data):
+            block = data[sent:sent + 16384]
+            n = U()
+            if not self.write_pipe(self.usb, 1, block, len(block), c.byref(n), None):
+                err = c.get_last_error()
+                if err == 121:
+                    raise TimeoutError("USB write timed out")
+                raise c.WinError(err)
+            if not n.value:
+                raise OSError("Empty USB write")
+            sent += n.value
+
+    def read(self, count):
+        # A USB packet can contain both the end of a header and payload.
+        data = getattr(self, "_pending", bytearray())
+        deadline = time.monotonic() + 5
+        while len(data) < count:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("No data")
+            size = min((count - len(data) + 63) // 64 * 64, 16384)
+            buf = c.create_string_buffer(size)
+            if getattr(self, "fd", None) is not None:
+                received = self._linux_bulk(0x81, buf, max(1, int(left * 1000)))
+            else:
+                n = U()
+                if not self.read_pipe(self.usb, 0x81, buf, size, c.byref(n), None):
+                    err = c.get_last_error()
+                    if err == 121:
+                        received = 0
+                    else:
+                        raise c.WinError(err)
+                else:
+                    received = n.value
+            if received:
+                data.extend(buf.raw[:received])
+                deadline = time.monotonic() + 5
+        self._pending = data[count:]
+        return bytes(data[:count])
+
+
+def frame(payload):
+    if len(payload) > LIMIT:
+        raise ValueError("Maximum 64 MiB per message")
+    return HEADER.pack(b"S2B1", len(payload), hashlib.sha256(payload).digest()) + payload
+
+
+def receive(dev):
+    header = dev.read(HEADER.size)
+    if len(header) != HEADER.size:
+        raise ValueError("Incomplete frame header")
+    magic, size, digest = HEADER.unpack(header)
+    if magic != b"S2B1" or size > LIMIT:
+        raise ValueError("Invalid frame. Reconnect both boards.")
+    payload = dev.read(size)
+    if hashlib.sha256(payload).digest() != digest:
+        raise ValueError("Checksum mismatch")
+    return payload
+
+
+def diagnostics(dev):
+    data = dev.request(0xc1, 0x34, length=64)
+    if len(data) != 64:
+        raise ValueError("Incomplete diagnostics")
+    raw, links, expired, full, wait = struct.unpack("<16s4I", data[:32])
+    version, end, _ = raw.partition(b"\0")
+    if not end or not version or any(c not in b"0123456789." for c in version):
+        raise ValueError("Invalid firmware version")
+    return ("firmware=%s links=%d expired=%d usb_full=%d tcp_wait=%d" %
+            (version.decode("ascii"), links, expired, full, wait) +
+            " peak=%d dma=%d tx=%d rx=%d wifi_lost=%d reason=%d rssi=%d sessions=%d" %
+            struct.unpack("<6IiI", data[32:]))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--index", type=int, default=0)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("list", "status", "diag", "recv", "echo"):
+        sub.add_parser(name)
+    sub.add_parser("send").add_argument("text")
+    sub.add_parser("bench").add_argument("size", type=int, nargs="?", default=1048576)
+    args = parser.parse_args()
+    devices = paths()
+    if args.cmd == "list":
+        for i, path in enumerate(devices):
+            print(i, path)
+        if not devices:
+            if os.name == "nt":
+                print("No S2 Bridge WinUSB interface found.")
+            else:
+                print("No S2 interface 07/00/00 found.")
+        return
+    if not 0 <= args.index < len(devices):
+        raise OSError("Device not found. Run list first.")
+    result = None
+    dev = Device(devices[args.index])
+    try:
+        status = dev.request(0xc1, 0x30, length=26)
+        version, role, link, busy = status[:4]
+        if version != 3:
+            raise ValueError("Unsupported firmware")
+        if args.cmd in ("status", "diag"):
+            print("AP" if role else "Station", status[4:10].hex().upper(),
+                  "TCP:", bool(link), "In use:", bool(busy))
+            if args.cmd == "diag":
+                print(diagnostics(dev))
+        elif busy:
+            raise OSError("Terminal is using the wireless bridge")
+        elif not link:
+            raise OSError("Wireless link offline")
+        elif args.cmd == "send":
+            dev.claim(status[10:26], args.cmd in ("send", "bench"))
+            dev.write(frame(args.text.encode()))
+            if receive(dev) != b"OK":
+                raise OSError("Missing receiver acknowledgement")
+            dev.confirm_response()
+        elif args.cmd == "recv":
+            dev.claim(status[10:26], args.cmd in ("send", "bench"))
+            result = receive(dev).decode()
+            dev.reply(b"OK")
+        elif args.cmd == "echo":
+            dev.claim(status[10:26], args.cmd in ("send", "bench"))
+            dev.reply(receive(dev))
+        elif args.cmd == "bench":
+            if not 1 <= args.size <= LIMIT:
+                raise ValueError("Size must be 1..67108864")
+            dev.claim(status[10:26], args.cmd in ("send", "bench"))
+            data = os.urandom(args.size)
+            start = time.perf_counter()
+            dev.write(frame(data))
+            if receive(dev) != data:
+                raise ValueError("Echo mismatch")
+            elapsed = time.perf_counter() - start
+            dev.confirm_response()
+            result = "Verified %d bytes each way, %.3fs, %.3f MB/s round-trip payload" % (
+                len(data), elapsed, len(data) * 2 / elapsed / 1e6)
+    except BaseException:
+        dev.release(abort=True)
+        raise
+    finally:
+        dev.close()
+    if result is not None:
+        print(result)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))

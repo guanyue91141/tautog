@@ -1,0 +1,135 @@
+# ESP32-S2-Mini 双向无线桥 · 固件 0.3.2
+
+[返回 Tautog](../README.md) · [桌面程序使用说明](../交付/使用说明.md) · [硬件与链路排查](../交付/硬件与链路排查.md)
+
+## 硬件清单
+
+| 物品 | 数量 | 要求 |
+| --- | ---: | --- |
+| ESP32-S2-Mini 开发板 | 2 | [LOLIN S2 Mini](https://www.wemos.cc/en/latest/s2/s2_mini.html) 板型，4 MB Flash，USB 接口直连芯片原生 USB |
+| USB-C 数据线 | 2 | 支持数据传输，分别接入两台电脑，不能只充电 |
+
+<p align="center">
+  <img src="../docs/images/esp32-s2-mini.jpg" width="460" alt="ESP32-S2-Mini 的 USB-C 接口、RST 键、0 键和板载天线">
+</p>
+
+图示为带 PSRAM 的 ESP32-S2-Mini。USB-C 接口上方是 **RST** 复位键，下方是 **0** 下载键，板右侧是天线。图示板面约 34 × 25 mm。固件无需 PSRAM，无需焊接排针。开发板图片保留原水印，权利归原作者。
+
+A 板烧录 `ap`，B 板烧录 `station`。各用 USB 接入一台电脑，A 板建立 WPA2 热点，B 板加入，板间使用 TCP 37211。电脑无需加入热点，AP 和 Station 均可接在运维端或被维护端。
+
+**USB 识别**　下载模式会出现临时串口。运行时使用单个 07/00/00 接口，Windows 绑定 WinUSB。当前工程的 USB 描述符使用 `03F0:52B1`、厂商字符串 `HP` 和产品名 `Printer`。设备实际用途为无线数据桥，与 HP 无关联。请根据插拔变化和序列号确认设备。部署自有硬件时请使用有权使用的 USB 标识，同步调整固件、桌面程序、工具和权限规则。
+
+## 生成独立凭据
+
+> [!WARNING]
+> 默认 [src/pair.h](src/pair.h) 中的 SSID 和密码已公开，其他人可以复制同一配对。实际运维请先生成独立凭据。此前烧录过公开凭据的两块板也需要一起更新。
+
+1. 下载[仓库的源码 ZIP](https://github.com/guanyue91141/tautog/archive/refs/tags/v0.3.3.zip)，解压到独立目录，例如 `C:/tautog-build`。以下步骤在**解压副本**的 `S2-Mini-Bridge` 目录执行，避免把新生成的私密凭据提交到 Git。
+2. 将 `src/pair.h` 改名为 `src/pair.public.h`。首次执行 `pio run` 时，[配对脚本](tools/pair.py) 会在原位置创建随机 SSID 和 128 位随机口令。保留原文件时会直接使用公开凭据。
+3. 在同一个目录一次构建 AP 和 Station。妥善保存新生成的 `pair.h` 和固件包。换电脑重新编译时沿用这份私有文件，换配对密码时同时更新两块板。
+
+## 从源码用 PlatformIO 构建
+
+安装 PlatformIO Core、Python 3 和主机端 GCC。工程使用 ESP-IDF、TinyUSB 和 `lolin_s2_mini` 板型。首次构建需要联网获取依赖。Windows 建议使用纯英文路径。
+
+```powershell
+pio run
+python tools/test_bridge.py
+python tools/test_session.py
+python tools/test_station.py
+python tools/test_transfer.py
+python tools/test_usb_batch.py
+python tools/package_pair.py
+```
+
+打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.2.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
+
+## 烧录两块板
+
+解压刚生成的固件包。A 板使用 `ap` 目录，B 板使用 `station` 目录，每块板都要烧录其目录中的 3 个文件。两端桌面程序使用同一版本，当前为 0.3.3，应用握手 V3.2。
+
+烧录将覆盖板上原引导程序、分区表与应用，包括原厂 MicroPython。若已有需要保留的程序和数据，先备份整片 Flash。使用独立的 4 MB 开发板，避免覆盖正在使用的设备。
+
+1. 一次只接一块板。按住 0，按下并松开 RST，再松开 0。用设备管理器查看新出现的 COM 号。
+2. 在解压目录打开 PowerShell。可用 Python 3.9–3.12 和 esptool 4.11。下面以 COM7 为例，请改为实际端口。
+
+```powershell
+python -m pip install esptool==4.11.0
+$port = "COM7"
+$role = "ap"
+python -m esptool --chip esp32s2 --port $port flash_id
+```
+
+确认芯片和容量后执行下面一条命令。写入完成后按一下 RST。如需重新进入下载模式，重复步骤 1。
+
+```powershell
+python -m esptool --chip esp32s2 --port $port --baud 460800 write_flash 0x1000 "$role/bootloader.bin" 0x8000 "$role/partitions.bin" 0x10000 "$role/firmware.bin"
+```
+
+3. 第二块板重新确认 COM 号，设置 `$role = "station"`，再执行写入命令。正常运行时不必寻找 COM 口。两块开发板均须接入 USB 主机并完成枚举，才会建立板间 TCP 连接。
+
+本地工具支持 Windows 10/11 和 Debian 10.10，Python 3.7 及以上，无需第三方包。Windows 用系统 WinUSB。Debian 10 打开 `/dev/bus/usb/BBB/DDD`，该节点通常只有 root 可读写。USB VID/PID 为 03F0:52B1。VID 0x03F0（十进制 1008）对应厂商名称 HP, Inc，USB 厂商字符串为 HP。
+
+也可以在手动进入下载模式后由 PIO 写入，以下两条分别在对应板子接入时运行。若 USB 自动复位无法识别，使用上面的 esptool 方式。
+
+```powershell
+pio run -e ap -t upload --upload-port COM7
+pio run -e station -t upload --upload-port COM8
+```
+
+## 连接终端
+
+两台电脑打开 Tautog，右上角均选择「无线」。被维护端选定本机板卡和 Shell，点击「开始监听」。运维端选定另一块板卡，点击「连接终端」。使用结束后点击「停止服务」。命令行测试工具与桌面程序独占板卡，切换前先关闭占用它的程序。
+
+## 验证顺序
+
+Windows 使用 `python`，Debian 10.10 使用 `sudo python3`。正常时分别显示 AP 或 Station，且 TCP 为 True。两块板接在同一台电脑时，先 `list`，再在子命令前加 `--index 0` 或 `--index 1`。
+
+```powershell
+python tools/bridge.py list
+python tools/bridge.py status
+```
+
+```bash
+sudo python3 tools/bridge.py list
+sudo python3 tools/bridge.py status
+```
+
+先在两端执行 `python tools/bridge.py status` 确认 TCP 在线且未占用。测试前停止终端会话及监听。先在 B 执行 `python tools/bridge.py recv`，5 秒内在 A 执行 `python tools/bridge.py send "你好 B"`。交换 A、B 再测一次。
+
+测速时 B 执行 `python tools/bridge.py echo`，5 秒内 A 执行 `python tools/bridge.py bench 1048576`。echo 每次只响应一帧。两端须使用同版工具。发起端验证响应并发出带随机数的 ACK，收到匹配的 DONE 才算成功，随后关闭连接。响应端发送 DONE 后最多等待 3 秒观察对端关闭。测速只计算数据往返和校验耗时，不计收尾确认。传输中断后本次消息需要重发，若帧失步请重连两板。
+
+## 读取诊断
+
+停止占用板卡的程序后运行 `python tools/bridge.py diag`。多板时用 `python tools/bridge.py --index 1 diag` 指定板卡。也可以在无线终端空闲时点「刷新」。读取诊断无需申请会话。
+
+| 字段 | 本次上电统计与最近一次采样 |
+| --- | --- |
+| links | 板间 TCP 建立且完成板间握手，包含首次和正常重建 |
+| expired | 本地占用连续 5 秒未续期，到期只计一次 |
+| usb_full | TCP 收到数据后，本机 USB IN 发送 FIFO 无空间的连续区间 |
+| tcp_wait | 本地 USB 数据发往 TCP 时遇到暂时不可写，直到下一次成功写入的区间 |
+| peak、dma | USB IN FIFO 估算峰值字节数、发送完成次数（含零长度包） |
+| tx、rx | 转发阶段 TCP 发送、接收字节数 |
+| wifi_lost、rssi | Station 断联事件数、最近一次准备 TCP 连接时的 RSSI（dBm），AP 端填 0 |
+| reason、sessions | 最近一次结束原因、进入 ACTIVE 次数 |
+
+每段连续等待只计一次。比较相同负载前后的增量，同时记录测试耗时。计数会在重新上电时清零，达到 32 位上限后回绕。
+
+当 USB IN 有数据待送且无法写入时，固件每 100 ms 检查 TCP 错误和对端关闭。连续 15 秒没有写入进展时结束本代，reason 记录为 9。
+
+## 0.3.2 的批量传输
+
+USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 1024 字节 DMA 暂存区，一次最多提交 16 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。USB 收发完成时通知桥接任务，空闲等待最多一个系统时钟节拍后检查 TCP 和复位信号。
+
+Windows 和 Linux 无线终端各预提交两次 4096 字节读取，按提交顺序消费实际收到的字节。短包可提前完成读取，零长度包不会关闭终端。两端应用的发送分块参数保持独立。
+
+`test_usb_batch.py` 在 PlatformIO 安装好依赖后运行。它使用本地 TinyUSB 的发送逻辑和模拟端点，检查短包、整包结束和连续传输。硬件测速请使用上文的回显流程，并另测终端操作。
+
+## 接口约定
+
+- 唯一接口的 `bInterfaceClass/bInterfaceSubClass/bInterfaceProtocol` 为 07/00/00。Bulk OUT `0x01`，Bulk IN `0x81`，最大包长 64 B。USB 产品字符串和接口字符串都是 Printer。固件只传递字节，应用自行分帧。测试工具采用 S2B1、4 字节小端长度、32 字节 SHA-256 和负载，单条消息最大 64 MiB。校验用于发现传输错误。
+- 控制端点使用接口 0。IN 0xC1 读取状态（0x30，26 字节）、授权（0x36，64 字节）、会话状态（0x37，34 字节）与诊断（0x34，64 字节）。诊断以 16 字节版本字符串开头，后接表中顺序的 12 个小端 32 位字段。
+- 每次 TCP 建连，两板各生成 16 字节随机数，结合烧录时的共同凭据派生本代临时密钥。主机用 16 字节代次和本机 16 字节随机数组成令牌，经 OUT 0x41 提交占用（0x31）、续期（0x32）、就绪（0x35）、释放（0x33）或中止（0x38）。
+- 只有本地 USB 完成 S3TX/S3RX 同步、两端角色匹配后才转发。应用每 750 ms 续期。ACTIVE 阶段正常释放会进入 DRAINING（阶段 7），最多用 2 秒排空 USB OUT 和待发 TCP 数据，超时记录为原因 8。中止、复位或 5 秒未续期直接关闭并重建 TCP。旧终端随连接结束。
+- 终端使用 Noise NNpsk0 验证并加密。两端上位机须使用相同的应用协议，终端正常结束时先交换加密结束帧和确认帧，再释放板卡。工具的 S2B1 回显单独进行，测试请使用随机数据。桥接不提供离线排队、断点续传或多对一。

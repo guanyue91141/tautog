@@ -1,0 +1,66 @@
+"""Exercise Station retry scheduling with synchronous and asynchronous failures."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+source = (Path(__file__).resolve().parents[1] / "src/radio.c").read_text(encoding="utf8")
+events = source[source.index("static portMUX_TYPE wifi_guard"):source.index("#endif\n\nvoid radio_start")]
+retry = source[source.index("    bool associated ="):source.index("    if (!associated ||")]
+
+stubs = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef int esp_event_base_t, esp_err_t, portMUX_TYPE;
+typedef uint32_t TickType_t;
+enum { WIFI_EVENT_STA_START, WIFI_EVENT_STA_CONNECTED, WIFI_EVENT_STA_DISCONNECTED };
+enum { ESP_OK, ESP_ERR_WIFI_CONN, ESP_FAIL };
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(p) ((void)(p))
+#define portEXIT_CRITICAL(p) ((void)(p))
+#define diag_add(...) ((void)0)
+#define pdMS_TO_TICKS(n) (n)
+static TickType_t now;
+static unsigned calls;
+static esp_err_t result;
+static TickType_t xTaskGetTickCount(void) { return now; }
+static esp_err_t esp_wifi_connect(void) { ++calls; return result; }
+"""
+test = r"""
+    return associated ? 1 : -1;
+}
+int main(void) {
+    now = UINT32_MAX - 500;
+    wifi_event(NULL, 0, WIFI_EVENT_STA_START, NULL);
+    result = ESP_ERR_WIFI_CONN;
+    assert(poll_station() < 0 && calls == 1);
+    now += 999;
+    assert(poll_station() < 0 && calls == 1);
+    result = ESP_FAIL;
+    ++now;
+    assert(poll_station() < 0 && calls == 2);
+    now += 1999;
+    assert(poll_station() < 0 && calls == 2);
+    result = ESP_OK;
+    ++now;
+    assert(poll_station() < 0 && calls == 3);
+    now += 4000;
+    assert(poll_station() < 0 && calls == 3);
+    wifi_event(NULL, 0, WIFI_EVENT_STA_CONNECTED, NULL);
+    assert(poll_station() == 1 && calls == 3);
+    wifi_event(NULL, 0, WIFI_EVENT_STA_DISCONNECTED, NULL);
+    now += 999;
+    assert(poll_station() < 0 && calls == 3);
+    ++now;
+    assert(poll_station() < 0 && calls == 4);
+    return 0;
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / "station.exe"
+    subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                   input=stubs + events + "static int poll_station(void) {\n" + retry.replace("return false;", "return -1;") + test,
+                   text=True, check=True)
+    subprocess.run([str(exe)], check=True, timeout=10)
+    print("Station retry and tick wrap OK")
