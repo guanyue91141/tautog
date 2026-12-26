@@ -93,12 +93,14 @@ int main(void){
         report_link(host,key);
         assert(query(STATUS3,0,26) && reply_copy[0]==3 && reply_copy[1]==BRIDGE_AP);
         gate_t gate={0};peer=i==1?1:2;pos=len=writes=announced=0;
+        assert(query(STATUS3,0,26) && reply_copy[2] && !reply_copy[3]);
         assert(gate_step(1,&gate,session_snapshot()));
         assert(!writes && !announced && !pos);
         host[0]^=1;assert(!cmd(CLAIM3));host[0]^=1;
         assert(rx_resets==i && tx_resets==i);
         len=72; writes=36;
         assert(cmd(CLAIM3) && !len && !writes);
+        assert(query(STATUS3,0,26) && reply_copy[2] && reply_copy[3]);
         assert(rx_resets==i+1 && tx_resets==i+1);
         len=7; writes=3;
         assert(!cmd(CLAIM3) && !cmd(READY3) && len==7 && writes==3);
@@ -111,24 +113,36 @@ int main(void){
         memcpy(input+36,"S3TX",4);memcpy(input+40,host,32);len=72;
         for(int j=0;j<25;j++)assert(gate_step(1,&gate,session_snapshot()));
         assert(writes==36 && !announced && !memcmp(output,"S3RX",4)&&!memcmp(output+4,host,32));
+        assert(query(STATUS3,0,26) && reply_copy[2] && reply_copy[3]);
         assert(cmd(KEEP3)&&cmd(READY3));
+        assert(query(STATUS3,0,26) && reply_copy[2] && reply_copy[3]);
         assert(gate_step(1,&gate,session_snapshot())==(i!=1));
         assert(announced==1 && query(STATE3,0,34));
         if(i==1)assert(reply_copy[32]==S3_CLOSING && reply_copy[33]==END_ROLE);
         else {
             assert(reply_copy[32]==S3_ACTIVE);
+            assert(query(STATUS3,0,26) && reply_copy[2] && reply_copy[3]);
             if(i==2){now+=5000;assert(!cmd(KEEP3));}
             else if(i==3)tud_printer_soft_reset_cb(0);
             else if(i%2) {
                 assert(cmd(CLOSE3) && session_snapshot().phase==S3_DRAINING);
+                now+=1999;
+                assert(query(STATUS3,0,26) && reply_copy[2] && reply_copy[3]);
+                assert(!memcmp(reply_copy+10,host,16));
                 assert(!cmd(KEEP3) && !cmd(CLAIM3));
-                if(i==5) {now+=2000; assert(session_snapshot().phase==S3_CLOSING && last_reason==END_DRAIN_TIMEOUT);}
+                if(i==5) {
+                    now++;
+                    assert(query(STATUS3,0,26) && !reply_copy[2] && !reply_copy[3]);
+                    assert(session_snapshot().phase==S3_CLOSING && last_reason==END_DRAIN_TIMEOUT);
+                }
                 else if(i==7) {assert(cmd(ABORT3) && last_reason==END_ABORT);}
                 else session_end(END_CLOSE);
             } else assert(cmd(ABORT3));
         }
         assert(session_snapshot().phase==S3_CLOSING && !cmd(KEEP3));
+        assert(query(STATUS3,0,26) && !reply_copy[2] && !reply_copy[3]);
         report_link(NULL,NULL);
+        assert(query(STATUS3,0,26) && !reply_copy[2] && !reply_copy[3]);
     }
     assert(query(PERF3,0,64) && !memcmp(reply_copy,"PF03",4));
     assert(!query(PERF3,0,63) && !query(PERF3,1,64));

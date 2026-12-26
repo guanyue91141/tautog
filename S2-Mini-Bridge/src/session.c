@@ -20,12 +20,19 @@ static void end_locked(uint8_t reason)
     mbedtls_platform_zeroize(psk, sizeof(psk));
 }
 
+// DRAINING retains exclusive ownership but has a separate, fixed deadline.
+static bool renewable(uint8_t phase)
+{
+    return phase == S3_CLAIMED || phase == S3_SYNCED ||
+           phase == S3_READY || phase == S3_ACTIVE;
+}
+
 static void expire_locked(TickType_t now)
 {
     if (state.phase == S3_DRAINING && (TickType_t)(now - last) >= pdMS_TO_TICKS(2000)) {
         end_locked(END_DRAIN_TIMEOUT);
     }
-    if (state.phase >= S3_CLAIMED && state.phase < S3_CLOSING &&
+    if (renewable(state.phase) &&
         (TickType_t)(now - last) >= pdMS_TO_TICKS(5000)) {
         end_locked(END_EXPIRED);
         diag_add(EXPIRED, 1);
@@ -92,7 +99,7 @@ bool session_control(uint8_t op, uint16_t role, const uint8_t token[32])
     } else if (!role && op == ABORT3 && state.phase == S3_DRAINING && !memcmp(token, state.token, 32)) {
         end_locked(END_ABORT);
         ok = true;
-    } else if (role == 0 && state.phase >= S3_CLAIMED && state.phase < S3_CLOSING &&
+    } else if (role == 0 && renewable(state.phase) &&
                !memcmp(token, state.token, 32)) {
         if (op == KEEP3) {
             last = now;
@@ -122,8 +129,9 @@ bool session_reply(uint8_t op, uint8_t *reply, uint16_t length)
     if (op == STATUS3 && length == 26) {
         reply[0] = 3;
         reply[1] = BRIDGE_AP;
-        reply[2] = state.phase > S3_DOWN && state.phase < S3_CLOSING;
-        reply[3] = state.phase >= S3_CLAIMED && state.phase < S3_CLOSING;
+        bool busy = renewable(state.phase) || state.phase == S3_DRAINING;
+        reply[2] = state.phase == S3_ONLINE || busy;
+        reply[3] = busy;
         memcpy(reply + 10, state.token, 16);
         ok = true;
     } else if (op == STATE3 && length == 34) {
