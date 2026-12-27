@@ -734,7 +734,7 @@ impl State {
             state,
 
             location: _, // e.g. is it on the numpad?
-            repeat: _,   // egui will figure this out for us
+            repeat,
             ..
         } = event;
 
@@ -762,6 +762,14 @@ impl State {
         // are mapped to the physical keys that normally contain C, X, V, etc.
         // See also: https://github.com/emilk/egui/issues/3653
         if let Some(active_key) = logical_key.or(physical_key) {
+            // A held clipboard shortcut may outlive a terminal selection.
+            // Consume native repeats before they turn into standalone Copy.
+            if pressed && *repeat && (active_key == egui::Key::Copy
+                || (self.egui_input.modifiers.command && active_key == egui::Key::C)
+                || (cfg!(windows) && self.egui_input.modifiers.ctrl && active_key == egui::Key::Insert))
+            {
+                return;
+            }
             if pressed
                 && clipboard_events(
                     &mut self.egui_input.events,

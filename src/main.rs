@@ -65,7 +65,7 @@ fn run() -> io::Result<()> {
     #[cfg(feature = "gui")]
     match args.first().map(String::as_str) {
         Some("--terminal-version") if args.len() == 1 => {
-            println!("tautog-desktop-v2");
+            println!("tautog-desktop-v3");
             return Ok(());
         }
         _ => {}

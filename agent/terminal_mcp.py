@@ -45,7 +45,7 @@ def unique(items):
 async def attach(path):
     info = json.loads(path.read_bytes(), object_pairs_hook=unique)
     if (type(info) is not dict or info.keys() != {"version", "port", "key"}
-            or type(info["version"]) is not int or info["version"] != 2
+            or type(info["version"]) is not int or info["version"] != 3
             or type(info["port"]) is not int or not 0 < info["port"] <= 65535
             or type(info["key"]) is not list or len(info["key"]) != 32
             or not all(type(n) is int and 0 <= n < 256 for n in info["key"])):
@@ -68,8 +68,22 @@ async def attach(path):
         raise
 
 
+def agent_identity():
+    # A host that restarts stdio can supply one independent random value
+    # per logical agent. Never inherit it in a desktop or terminal child.
+    value = os.environ.pop("TAUTOG_AGENT_TOKEN", None)
+    if value is None:
+        return secrets.token_bytes(32)
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value) or not int(value, 16):
+        raise ValueError("TAUTOG_AGENT_TOKEN 需要 32 字节随机数的十六进制编码")
+    return hmac.digest(bytes.fromhex(value), b"tautog/desktop/v3/agent", "sha256")
+
+
 class Terminal:
     def __init__(self):
+        # Same adapter, even across disconnect/reconnect. Kept out of tool
+        # arguments, results, logs and the desktop endpoint file.
+        self._agent = agent_identity()
         self.reader = self.writer = None
         self.joined = False
         self.revocation = None
@@ -214,7 +228,7 @@ class Terminal:
                             break
                         except (FileNotFoundError, ConnectionRefusedError):
                             continue
-            result = await self.request(360, op="Join", pin=pin)
+            result = await self.request(360, op="Join", pin=pin, agent=list(self._agent))
             if result.keys() != {"connected"} or result["connected"] is not True:
                 raise ConnectionError("桌面未确认共享")
             self.joined = True
@@ -288,7 +302,7 @@ async def terminal_status() -> dict:
 
 @app.tool()
 async def terminal_connect(pin: str = "") -> dict:
-    """请求本机用户批准共享桌面上的 Bash。如未连接将使用选定设备，蓝牙可传六位固定码。"""
+    """共享桌面 Bash。同一 Agent 在本次终端内首次申请需确认，撤销后重新申请。仅新建蓝牙连接可传六位固定码。"""
     async with terminal.transaction():
         try:
             await terminal.connect(pin)

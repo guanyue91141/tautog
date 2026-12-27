@@ -21,6 +21,9 @@ use std::{
 };
 
 pub type Response = Result<Value, String>;
+// Private to the stdio adapter. Never use a model-supplied display name
+// as proof that a returning caller was approved.
+pub type AgentId = [u8; 32];
 // Dropping the socket acknowledges revocation. Serialize that transition
 // with the final enqueue so no unsent command survives the acknowledgement.
 pub struct Lease(std::sync::Mutex<bool>);
@@ -64,7 +67,7 @@ impl Request {
 #[derive(Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum Message {
-    Join { pin: String },
+    Join { pin: String, agent: AgentId },
     Status {},
     Run { command: String, deadline_ms: u64 },
 }
@@ -117,7 +120,7 @@ impl Broker {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let key = rand::random::<[u8; 32]>();
-        let info = json!({"version":2,"port":listener.local_addr()?.port(),"key":key});
+        let info = json!({"version":3,"port":listener.local_addr()?.port(),"key":key});
         let tmp = file.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
         let mut opts = fs::OpenOptions::new();
         #[cfg(unix)]
@@ -278,8 +281,10 @@ fn serve(
                     respond(reader.get_mut(), Ok(json!({"connected":true})))?;
                     continue;
                 }
-                Message::Join { pin }
-                    if !joined && (pin.is_empty() || crate::parse_pin(pin.as_bytes()).is_ok()) =>
+                Message::Join { pin, agent }
+                    if !joined
+                        && *agent != [0; 32]
+                        && (pin.is_empty() || crate::parse_pin(pin.as_bytes()).is_ok()) =>
                 {
                     now + Duration::from_secs(360)
                 }
@@ -392,11 +397,14 @@ mod tests {
         conn.write_all(&mac(&key, 2, &pair).finalize().into_bytes())
             .unwrap();
         let mut peer = BufReader::new(conn);
-        peer.get_mut()
-            .write_all(b"{\"op\":\"Join\",\"pin\":\"012345\"}\n")
-            .unwrap();
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"op":"Join","pin":"012345","agent":vec![7u8;32]})
+        )
+        .unwrap();
         let req = host.inbox.recv_timeout(Duration::from_secs(4)).unwrap();
-        assert!(matches!(&req.message,Message::Join{pin} if pin=="012345"));
+        assert!(matches!(&req.message,Message::Join{pin,agent} if pin=="012345" && *agent==[7;32]));
         let live = req.live.clone();
         req.reply(Ok(json!({"connected":true})));
         let mut row = String::new();

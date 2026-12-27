@@ -1,7 +1,8 @@
 //! Only the foreground desktop can grant a lease on a specific live PTY.
 use super::*;
 use broker::Lease;
-use broker::{Message, Request};
+use broker::{AgentId, Message, Request};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 struct Approval {
@@ -13,8 +14,16 @@ struct Approval {
     existing: bool,
     approved: bool,
 }
+// A lease ends with one IPC socket. Consent ends with its PTY or revocation.
+struct Grants {
+    id: u64,
+    wireless: bool,
+    target: String,
+    agents: HashSet<AgentId>,
+}
 #[derive(Default)]
 pub(super) struct Sharing {
+    grants: Option<Grants>,
     prompt: Option<Approval>,
     live: Option<(u64, Arc<Lease>)>,
     pub(super) draft: String,
@@ -45,11 +54,27 @@ impl App {
             }
         }
     }
+    fn grants_current(&self, grants: &Grants) -> bool {
+        self.active
+            && !self.cfg.server
+            && self.job.as_ref().is_some_and(|job| job.id == grants.id)
+            && self.supervisor.id == grants.id
+            && self.supervisor.phase != Phase::Closing
+            && self.cfg.wireless == grants.wireless
+            && self.selected_target() == grants.target
+    }
+    fn revoke_sharing(&mut self) {
+        self.sharing.grants = None;
+        if let Some(a) = self.sharing.prompt.take() {
+            a.req.reject("共享授权已撤销");
+        }
+        self.detach();
+    }
     fn receive(&mut self, req: Request, ctx: &Context) {
         if !req.valid() {
             return;
         }
-        if let Message::Join { pin } = &req.message
+        if let Message::Join { pin, .. } = &req.message
             && !pin.is_empty()
             && (self.job.is_some() || self.cfg.wireless)
         {
@@ -57,12 +82,17 @@ impl App {
             return;
         }
         match req.message {
-            Message::Join { .. }
+            Message::Join { agent, .. }
                 if !self.cfg.server
                     && self.sharing.live.is_none()
                     && self.sharing.prompt.is_none()
                     && (self.idle() || self.job.is_some()) =>
             {
+                let approved = self
+                    .sharing
+                    .grants
+                    .as_ref()
+                    .is_some_and(|g| self.grants_current(g) && g.agents.contains(&agent));
                 self.sharing.prompt = Some(Approval {
                     dialog: Id::new(("agent-approval", rand::random::<u128>())),
                     req,
@@ -70,10 +100,13 @@ impl App {
                     target: self.selected_target().into(),
                     wireless: self.cfg.wireless,
                     existing: self.job.is_some(),
-                    approved: false,
+                    approved,
                 });
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                if !approved {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                ctx.request_repaint();
             }
             Message::Run { .. }
                 if self.active
@@ -114,7 +147,7 @@ impl App {
                     a.req.reject("所选设备未就绪");
                     return;
                 }
-                let Message::Join { pin } = &a.req.message else {
+                let Message::Join { pin, .. } = &a.req.message else {
                     unreachable!()
                 };
                 self.launch_with_pin(ctx, (!pin.is_empty() && !a.wireless).then_some(pin));
@@ -134,7 +167,17 @@ impl App {
                     return;
                 }
 
-                if c.ready() {
+                if c.ready() && job.id == a.id && a.req.valid() {
+                    let Message::Join { agent, .. } = a.req.message else {
+                        unreachable!()
+                    };
+                    let grants = self.sharing.grants.get_or_insert_with(|| Grants {
+                        id: job.id,
+                        wireless: a.wireless,
+                        target: a.target.clone(),
+                        agents: HashSet::new(),
+                    });
+                    grants.agents.insert(agent);
                     c.shared = true;
                     c.journal().record("系统", "共享", "Agent 已加入");
                     self.sharing.live = Some((job.id, a.req.live.clone()));
@@ -146,6 +189,14 @@ impl App {
         self.sharing.prompt = Some(a);
     }
     pub(super) fn poll_share(&mut self, ctx: &Context) {
+        if self
+            .sharing
+            .grants
+            .as_ref()
+            .is_some_and(|g| !self.grants_current(g))
+        {
+            self.revoke_sharing();
+        }
         if self.sharing.live.as_ref().is_some_and(|(id, v)| {
             !v.valid() || !self.active || self.job.as_ref().is_none_or(|job| job.id != *id)
         }) {
@@ -190,10 +241,10 @@ impl App {
                 ui.set_max_width(410.);
                 ui.label(format!("{} · {}",if a.wireless{"无线"}else{"蓝牙"},a.target));
                 ui.label(if a.existing{"加入当前会话"}else{"连接所选设备并共享会话"});
-                ui.label("Agent 可用远端账户执行命令并读取命令期间的输出。双方共用 Bash、工作目录及环境。授权持续至撤销或断开。");
+                ui.label("Agent 可用远端账户执行命令并读取命令期间的输出。双方共用 Bash、工作目录及环境。同一 Agent 在本会话内再次加入时自动同意，断开终端或撤销后失效。");
                 ui.horizontal(|ui|{
                     deny=ui.button("拒绝").clicked();
-                    if ui.add_enabled(!a.target.is_empty(),Button::new("允许本次共享")).clicked(){a.approved=true;}
+                    if ui.add_enabled(!a.target.is_empty(),Button::new("允许本会话共享")).clicked(){a.approved=true;}
                 });
             });
         if deny {
@@ -244,8 +295,14 @@ impl App {
                         j.toggle()
                     }
                 }
+                if let Some(grants) = &s.grants {
+                    remove = ui
+                        .button(format!("撤销授权 ({})", grants.agents.len()))
+                        .on_hover_text("移除当前 Agent 并清除本会话全部 Agent 授权")
+                        .clicked();
+                }
                 if s.live.is_some() {
-                    remove = ui.button("移除 Agent").clicked()
+                    ui.label("Agent 已加入");
                 } else if s.prompt.as_ref().is_some_and(|a| a.approved) {
                     if ui.button("等待 Bash · 取消").clicked() {
                         s.prompt.take().unwrap().req.reject("已取消等待")
@@ -267,6 +324,7 @@ impl App {
                             )
                             .clicked()
                     {
+                        self.vt.clear_selection();
                         c.hand_back(input.as_ref().unwrap());
                     }
                     if c.pending() > 0 && ui.button(format!("取消排队 ({})", c.pending())).clicked()
@@ -298,6 +356,7 @@ impl App {
                         || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                     {
                         if c.human(&s.draft) {
+                            self.vt.clear_selection();
                             s.draft.clear();
                             ui.ctx().request_repaint()
                         }
@@ -308,7 +367,7 @@ impl App {
         });
         drop(guard);
         if remove {
-            self.detach()
+            self.revoke_sharing()
         }
     }
 }
@@ -320,7 +379,10 @@ mod tests {
         let (answer, rx) = mpsc::sync_channel(1);
         (
             Request {
-                message: Message::Join { pin: String::new() },
+                message: Message::Join {
+                    pin: String::new(),
+                    agent: [1; 32],
+                },
                 live: Lease::new(),
                 answer,
                 deadline: Instant::now() + Duration::from_secs(5),
@@ -336,6 +398,7 @@ mod tests {
         let (mut req, rx) = join();
         req.message = Message::Join {
             pin: "012345".into(),
+            agent: [1; 32],
         };
         app.receive(req, &Context::default());
         assert!(rx.recv().unwrap().is_err());
@@ -377,6 +440,33 @@ mod tests {
         app.detach();
         assert!(app.active && app.job.is_some());
         assert_eq!(app.sharing.draft, "half");
+        // An unrelated adapter still has to ask, even for the same device.
+        let (mut req, other) = join();
+        req.message = Message::Join {
+            pin: String::new(),
+            agent: [2; 32],
+        };
+        app.receive(req, &ctx);
+        app.poll_share(&ctx);
+        assert!(app.blocked() && other.try_recv().is_err());
+        app.sharing.prompt.take().unwrap().req.reject("拒绝");
+        let (req, rx) = join();
+        app.receive(req, &ctx);
+        assert!(!app.blocked());
+        app.poll_share(&ctx);
+        assert!(rx.try_recv().unwrap().is_ok());
+        app.sharing.live.as_ref().unwrap().1.revoke();
+        app.poll_share(&ctx);
+        assert!(app.sharing.live.is_none());
+        app.revoke_sharing();
+        let (req, _) = join();
+        app.receive(req, &ctx);
+        assert!(app.blocked());
+        app.sharing.prompt.as_mut().unwrap().approved = true;
+        app.poll_share(&ctx);
+        app.cfg.mac = "00:11:22:33:44:55".into();
+        app.poll_share(&ctx);
+        assert!(app.sharing.grants.is_none() && app.sharing.live.is_none());
         let (req, rx) = join();
         app.receive(req, &ctx);
         app.sharing.prompt.as_mut().unwrap().approved = true;

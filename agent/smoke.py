@@ -15,10 +15,13 @@ async def check(live=False, ask_pin=False):
     root = Path(os.environ["LOCALAPPDATA"]) / "tautog-mcp"
     with tempfile.TemporaryDirectory() as tmp:
         local = os.environ["LOCALAPPDATA"] if live else tmp
+        env = {"LOCALAPPDATA": local, "PYTHONUTF8": "1"}
+        if live and "TAUTOG_AGENT_TOKEN" in os.environ:
+            env["TAUTOG_AGENT_TOKEN"] = os.environ["TAUTOG_AGENT_TOKEN"]
         params = StdioServerParameters(
             command=str(root / "venv/Scripts/python.exe"),
             args=["-I", str(root / "terminal_mcp.py")],
-            env={"LOCALAPPDATA": local, "PYTHONUTF8": "1"},
+            env=env,
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             info = await client.initialize()
@@ -54,6 +57,10 @@ async def check(live=False, ask_pin=False):
                     assert result == {"output": "终端 MCP", "exit_code": 7}, result
                 finally:
                     await call("disconnect")
+                # Same adapter and live PTY: rejoins without a second dialog.
+                async with asyncio.timeout(10):
+                    await call("connect")
+                    assert (await call("status"))["connected"]
             await call("disconnect")
             assert not (await call("status"))["connected"]
     print("PASS", "live" if live else "offline", "MCP stdio")

@@ -2,12 +2,35 @@
 import asyncio
 import hmac
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import terminal_mcp as m
+
+
+class TestIdentity(unittest.TestCase):
+    def test_restarted_stdio_identity_is_scoped_by_host(self):
+        def launch(token):
+            return subprocess.check_output(
+                [sys.executable, "-B", "-c",
+                 "import os, hashlib, terminal_mcp as m; "
+                 "assert 'TAUTOG_AGENT_TOKEN' not in os.environ; "
+                 "print(hashlib.sha256(m.terminal._agent).hexdigest())"],
+                cwd=Path(__file__).parent, env=dict(os.environ, TAUTOG_AGENT_TOKEN=token),
+            )
+        first = launch("ab" * 32)
+        self.assertEqual(first, launch("ab" * 32))
+        self.assertNotEqual(first, launch("cd" * 32))
+
+    def test_invalid_token_is_rejected(self):
+        for bad in ("", "0" * 64, "agent-name"):
+            with patch.dict(os.environ, TAUTOG_AGENT_TOKEN=bad), self.assertRaises(ValueError):
+                m.agent_identity()
 
 
 class TestDesktop(unittest.IsolatedAsyncioTestCase):
@@ -22,7 +45,7 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
         self.release = asyncio.Event()
         self.mode = "ok"
         self.host = await asyncio.start_server(self.peer, "127.0.0.1", 0)
-        self.path.write_text(json.dumps(dict(version=2, key=list(self.key),
+        self.path.write_text(json.dumps(dict(version=3, key=list(self.key),
                                             port=self.host.sockets[0].getsockname()[1])))
         self.term = m.Terminal()
         for mock in [patch.object(m, "terminal", self.term),
@@ -83,13 +106,24 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
             w.close()
             self.done.set()
 
+    async def test_identity_survives_reconnect_but_is_private_to_adapter(self):
+        for _ in range(2):
+            self.assertEqual(await m.terminal_connect(), {"connected": True})
+            await m.terminal_disconnect()
+        first, second = [msg["agent"] for msg in self.messages]
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 32)
+        self.assertNotEqual(first, list(m.Terminal()._agent))
+        with self.assertRaises(m.ToolError):
+            await m.app.call_tool("terminal_connect", {"agent": first})
+
     async def test_join_run_leave(self):
         await m.terminal_connect("012345")
         await m.terminal_connect()
         self.assertTrue((await m.terminal_status())["connected"])
         self.assertEqual(await m.terminal_run("pwd"), {"output": "中文", "exit_code": 7})
         self.assertIs(type(self.messages[1].pop("deadline_ms")), int)
-        self.assertEqual(self.messages, [{"op": "Join", "pin": "012345"},
+        self.assertEqual(self.messages, [{"op": "Join", "pin": "012345", "agent": list(self.term._agent)},
                                         {"op": "Run", "command": "pwd"}])
         await m.terminal_disconnect()
         await asyncio.wait_for(self.done.wait(), 2)
@@ -106,7 +140,7 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(leave, 2)
         with self.assertRaisesRegex(ConnectionError, "取消"):
             await retry
-        self.assertEqual(self.messages, [{"op": "Join", "pin": ""}])
+        self.assertEqual(self.messages, [{"op": "Join", "pin": "", "agent": list(self.term._agent)}])
         self.assertFalse(self.term.connected())
         self.mode = ""
         await m.terminal_connect()

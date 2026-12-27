@@ -1277,7 +1277,9 @@ impl App {
         } else {
             format!("RFCOMM  /  {:02}", self.cfg.channel)
         };
-        let header_meta = if !self.cfg.server && self.cfg.proxy_enabled {
+        let header_meta = if !self.cfg.server && self.vt.selected() {
+            "选区已暂停显示 · Esc 取消".to_owned()
+        } else if !self.cfg.server && self.cfg.proxy_enabled {
             format!("{medium}  ·  SOCKS5 :{}", self.cfg.proxy_port)
         } else if self.cfg.server && self.cfg.allow_proxy {
             format!("{medium}  ·  允许代理出口")
@@ -1306,9 +1308,19 @@ impl App {
             |ui| {
                 let link =
                     |s: &str| Button::new(RichText::new(s).color(dim).size(13.)).frame(false);
+                let selected = !self.cfg.server && self.vt.selected();
                 if ui
-                    .add_enabled(self.cfg.server || self.screen_visible(), link("复制"))
-                    .on_hover_text("复制当前屏幕")
+                    .add_enabled(
+                        self.cfg.server || self.screen_visible(),
+                        link(if selected { "复制选区" } else { "复制" }),
+                    )
+                    .on_hover_text(if self.cfg.server {
+                        "复制服务日志"
+                    } else if selected {
+                        "复制选区并恢复实时显示 · Ctrl+C 复制 · Esc 取消"
+                    } else {
+                        "拖动鼠标选择文字，无选区时复制当前屏幕"
+                    })
                     .clicked()
                 {
                     if self.cfg.server {
@@ -1323,6 +1335,7 @@ impl App {
                     && let Some(job) = &self.job
                     && ui.add(link("Ctrl+C")).clicked()
                 {
+                    self.vt.clear_selection();
                     if let Err(e) = job.tx.keys(&[3]) {
                         self.input_error(e);
                     }
@@ -1360,7 +1373,7 @@ impl App {
             if let Err(err) = terminal::draw(
                 ui,
                 inner,
-                &self.vt,
+                &mut self.vt,
                 tx,
                 self.cfg.font,
                 std::mem::take(&mut self.focus),
