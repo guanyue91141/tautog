@@ -5,6 +5,8 @@ from pathlib import Path
 
 source = (Path(__file__).resolve().parents[1] / "src/bridge.c").read_text(encoding="utf8")
 loop = source[source.index("static bool establish"):len(source)]
+network = (Path(__file__).resolve().parents[1] / "src/network.c").read_text(encoding="utf8")
+loop += network[network.index("void peer_close"):network.index("int peer_socket")]
 stubs = (Path(__file__).resolve().parents[1]/"src/bridge.h").read_text().replace("#pragma once","") + r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -17,6 +19,10 @@ struct timeval { long tv_sec, tv_usec; };
 #define SO_SNDTIMEO 2
 #define SO_RCVTIMEO 3
 #define SO_KEEPALIVE 4
+#define SO_LINGER 5
+struct linger { int l_onoff, l_linger; };
+static int linger_seconds = -1, closed, blocking_error;
+static void close(int fd) { assert(fd == 1 && linger_seconds >= 0); ++closed; }
 #define IPPROTO_TCP 6
 #define TCP_NODELAY 1
 #define TCP_KEEPIDLE 2
@@ -27,10 +33,17 @@ struct timeval { long tv_sec, tv_usec; };
 #define LINK_KEY "0123456789abcdef0123456789abcdef"
 #define MBEDTLS_MD_SHA256 1
 static int setsockopt(int fd, int level, int opt, const void *val, size_t len) {
-    (void)fd; (void)level; (void)opt; (void)val; (void)len;
+    if (level == SOL_SOCKET && opt == SO_LINGER) {
+        const struct linger *policy = val;
+        assert(fd == 1 && len == sizeof(*policy) && policy->l_onoff == 1);
+        linger_seconds = policy->l_linger;
+    }
     return 0;
 }
-#define fcntl(...) 0
+static int fcntl(int fd, int cmd, int flags) {
+    assert(fd == 1 && cmd == F_SETFL);
+    return flags == 0 && blocking_error ? -1 : 0;
+}
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define tud_printer_write_flush() ((void)0)
@@ -75,7 +88,7 @@ static int getsockopt(int fd,int level,int option,int *value,socklen_t *size){
 void diag_peak(uint32_t n) {assert(n<=8192);}
 void diag_add(unsigned i,uint32_t n){if(i==USB_FULL||i==TCP_WAIT)pressure[i==USB_FULL]+=n;}
 snapshot_t session_snapshot(void){return (snapshot_t){.phase=draining && ticks ? S3_DRAINING : force_reset&&ticks>=5?S3_CLOSING:S3_ACTIVE};}
-void session_end(uint8_t r){if(!reason) reason=r;}
+uint8_t session_end(uint8_t r){if(!reason) reason=r;return reason;}
 bool session_advance(uint8_t a,uint8_t b){(void)a;(void)b;assert(0);return false;}
 static unsigned voluntary;
 static void vTaskDelay(int n) { (void)n; assert(linked); ++voluntary; assert(++ticks < 200000); }
@@ -106,7 +119,7 @@ static int send(int fd, const void *p, size_t n, int flags) {
         est_send_off += take;
         return (int)take;
     }
-    if (ticks % 7 == 0) { errno = EAGAIN; return -1; }
+    if (failure==5 || ticks % 7 == 0) { errno = EAGAIN; return -1; }
     n = min_sz(n, 113); assert(rb + n <= N); memcpy(out_b + rb, p, n); rb += n; return (int)n;
 }
 static int recv(int fd, void *p, size_t n, int flags) {
@@ -134,7 +147,7 @@ static int recv(int fd, void *p, size_t n, int flags) {
 }
 static size_t tud_printer_write_available(void) {
     if (sparse) return 8192;
-    if (failure) return 0;
+    if (failure && failure!=5) return 0;
     return (ticks < 200 || ticks % 5 == 0) ? 0 : (ticks % 99) + 1;
 }
 static int tud_printer_write(const void *p, size_t n) {
@@ -150,6 +163,14 @@ static void reset_est(void) {
     for (size_t i = 0; i < 16; i++) est_peer[4 + i] = (uint8_t)(0x30 + i + (BRIDGE_AP ? 16 : 0));
 }
 int main(void) {
+    peer_close(1, true);
+    assert(linger_seconds == 2 && closed == 1);
+    peer_close(1, false);
+    assert(linger_seconds == 0 && closed == 2);
+    blocking_error=1; linger_seconds=-1;
+    peer_close(1, true);
+    assert(linger_seconds == 0 && closed == 3);
+    blocking_error=0;
     uint8_t gen[16] = {0}, key[32] = {0};
     reset_est();
     assert(establish(1, gen, key));
@@ -200,7 +221,7 @@ int main(void) {
     for(unsigned n=0;n<=6000;n+=6000) {
         at=rb=N-n; bt=ra=N; reason=0; ticks=7;
         memset(out_b+rb,0,n);
-        reset_est(); transfer(1);
+        reset_est(); assert(transfer(1));
         assert(!linked && !measuring && reason==END_CLOSE && rb==N);
         if(n) assert(ticks>7 && !memcmp(out_b+N-n,a+N-n,n));
     }
@@ -210,7 +231,7 @@ int main(void) {
         reason=ticks=0;
         at=rb=N-n;bt=N;
         memset(out_b+rb,0,n);
-        transfer(1);
+        assert(transfer(1));
         assert(!linked && reason==END_CLOSE && rb==N && !memcmp(out_b+N-n,a+N-n,n));
     }
     draining=false;
@@ -218,12 +239,24 @@ int main(void) {
         reset_est();
         at=rb=N;
         reason=probes_seen=ticks=bt=ra=0;
-        transfer(1);
+        assert(!transfer(1));
         assert(!linked && bt==BRIDGE_CHUNK && !ra && probes_seen>0);
         if(failure==4) assert(reason==END_USB_STALL && ticks>=15000 && ticks<15100);
         else assert(reason==END_TCP && ticks<110);
     }
-    puts("Backpressure reset/FIN/error/timeout and tick wrap OK");
+    // The peer can keep sending while our send window never reopens.
+    // RX progress must not prolong TX. Exercise timer wrap and recovery.
+    failure=5;
+    at=rb=bt=ra=ticks=reason=0;
+    reset_est();
+    assert(!transfer(1) && reason==END_TCP_STALL && ticks>=15000 && ticks<15100);
+    assert(ra>0 && rb==0 && at==BRIDGE_CHUNK && !linked);
+    failure=0;
+    at=rb=bt=ra=ticks=reason=0;
+    reset_est();
+    transfer(1);
+    assert(ra==N && rb==N && !memcmp(out_a,b,N) && !memcmp(out_b,a,N));
+    puts("Backpressure reset/FIN/error/timeout, tick wrap and recovery OK");
     puts("Bidirectional simulated transfer OK: 1048593 bytes per direction");
     return 0;
 }

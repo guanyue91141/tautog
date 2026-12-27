@@ -4,25 +4,47 @@
 use super::{READ_SIZE, ReadBlock};
 use std::io;
 
+#[derive(Debug)]
+struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("无线会话已断开")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+// A locally cancelled request is terminal for this queue, but not a USB
+// failure. Keep the source even when both cases have kind ConnectionReset.
+pub(super) fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, Cancelled)
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct Fault(io::ErrorKind, Option<i32>, String);
+pub(super) enum Fault {
+    Cancelled,
+    Failed(io::ErrorKind, Option<i32>, String),
+}
 impl Fault {
     pub fn capture(e: &io::Error) -> Self {
         // read_exact/write_all retry Interrupted without consulting cancellation.
         // A latched fault is terminal for this generation, even after stop().
+        if e.get_ref().is_some_and(|e| e.is::<Cancelled>()) {
+            return Self::Cancelled;
+        }
         if e.kind() == io::ErrorKind::Interrupted {
-            return Self(
+            return Self::Failed(
                 io::ErrorKind::ConnectionAborted,
                 None,
                 format!("USB 请求被中断：{e}"),
             );
         }
-        Self(e.kind(), e.raw_os_error(), e.to_string())
+        Self::Failed(e.kind(), e.raw_os_error(), e.to_string())
     }
     pub fn error(&self) -> io::Error {
-        match self.1 {
-            Some(n) => io::Error::from_raw_os_error(n),
-            None => io::Error::new(self.0, self.2.clone()),
+        match self {
+            Self::Cancelled => cancelled(),
+            Self::Failed(_, Some(n), _) => io::Error::from_raw_os_error(*n),
+            Self::Failed(kind, None, message) => io::Error::new(*kind, message.clone()),
         }
     }
 }
@@ -88,19 +110,41 @@ impl Pipeline {
     }
     pub fn summary(&self) -> String {
         format!(
-            "USB IN 提交 {} 完成 {} 短读 {} 空包 {} 未消费 {} 故障 {}",
+            "USB IN 提交 {} 完成 {} 短读 {} 空包 {} 未消费 {} 取消 {} 故障 {}",
             self.submitted,
             self.completed,
             self.short,
             self.empty,
             self.submitted - self.completed,
-            self.fault.is_some() as u8
+            matches!(self.fault, Some(Fault::Cancelled)) as u8,
+            matches!(self.fault, Some(Fault::Failed(..))) as u8
         )
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_is_terminal_and_distinct_from_a_device_reset() {
+        for (err, summary) in [
+            (cancelled(), "取消 1 故障 0"),
+            (io::ErrorKind::ConnectionReset.into(), "取消 0 故障 1"),
+            (io::Error::from_raw_os_error(995), "取消 0 故障 1"),
+        ] {
+            let mut p = Pipeline::default();
+            let mut b = Box::new([0; READ_SIZE]);
+            let outcome = Fault::capture(&err);
+            p.read(&mut b, |action, _| match action {
+                Action::Submit(_) => Ok(0),
+                Action::Complete(_) => Err(outcome.error()),
+            })
+            .unwrap_err();
+            assert!(p.summary().ends_with(summary));
+            let saved = p.read(&mut b, |_, _| panic!()).unwrap_err();
+            assert_eq!(saved.kind(), err.kind());
+            assert_eq!(saved.raw_os_error(), err.raw_os_error());
+        }
+    }
     #[test]
     fn completed_bytes_before_refill_error() {
         let mut p = Pipeline::default();

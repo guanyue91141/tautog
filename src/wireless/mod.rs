@@ -1123,7 +1123,7 @@ pub mod tests {
         }
         let mut data = [0; 64];
         assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let version = b"0.3.3"; // DIAG from the shipping S2 pair, independent of Cargo.
+        let version = b"0.3.4"; // DIAG from the shipping S2 pair, independent of Cargo.
         data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
         data[20] = 3;

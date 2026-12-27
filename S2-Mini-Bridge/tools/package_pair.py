@@ -28,13 +28,25 @@ def validate_usb(app):
         raise ValueError("Invalid USB device descriptor or bcdDevice")
 
 
+def validate_role(role, app, elf):
+    # The app descriptor binds the image to its unstripped PlatformIO ELF.
+    # Only the Station links station_ready, only the AP queries its STA list.
+    if app[176:208] != hashlib.sha256(elf).digest():
+        raise ValueError(f"{role}: firmware.bin and firmware.elf do not match")
+    symbols = (b"\0esp_wifi_ap_get_sta_list\0" in elf, b"\0station_ready\0" in elf)
+    if symbols != (role == "ap", role == "station"):
+        raise ValueError(f"{role}: wrong or unknown board role")
+
+
 def validate(role, secrets):
     directory = ROOT / ".pio" / "build" / role
     config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
     for key, value in {
         "ESP_DEFAULT_CPU_FREQ_MHZ": 240, "COMPILER_OPTIMIZATION_PERF": 1,
-        "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 32768,
-        "LWIP_TCP_WND_DEFAULT": 32768, "LWIP_TCP_RECVMBOX_SIZE": 25,
+        "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 5760,
+        "LWIP_TCP_WND_DEFAULT": 8640, "LWIP_TCP_RECVMBOX_SIZE": 10,
+        "LWIP_TCP_MSS": 1440, "LWIP_TCP_OVERSIZE_MSS": 1, "LWIP_SO_LINGER": 1,
+        "ESP_WIFI_DYNAMIC_TX_BUFFER_NUM": 12, "ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": 12,
         "FREERTOS_UNICORE": 1, "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
         "FREERTOS_RUN_TIME_COUNTER_TYPE_U64": 1, "FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER": 1,
         "ESPTOOLPY_FLASHMODE_QIO": 1, "ESPTOOLPY_FLASHFREQ_80M": 1,
@@ -60,6 +72,7 @@ def validate(role, secrets):
     header = struct.unpack_from("<HBBII", parts["partitions"], 64)
     assert header == (0x50aa, 0, 0, 0x10000, 0x300000)
     app = parts["firmware"]
+    validate_role(role, app, (directory / "firmware.elf").read_bytes())
     assert len(app) < 0x300000
     assert app[48:80].rstrip(b"\0") == FIRMWARE
     assert all(s in app for s in secrets)
@@ -89,7 +102,7 @@ def main():
     for role, parts in builds.items():
         for name, data in parts.items():
             files[f"{role}/{name}.bin"] = data
-    for name in ("tools/bridge.py", "README.md"):
+    for name in ("tools/bridge.py", "tools/duplex.py", "README.md"):
         files[name] = (ROOT / name).read_bytes()
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()

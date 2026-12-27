@@ -62,11 +62,14 @@ snapshot_t session_snapshot(void)
     return copy;
 }
 
-void session_end(uint8_t reason)
+// The first terminal transition owns both diagnostics and socket disposition.
+uint8_t session_end(uint8_t reason)
 {
     portENTER_CRITICAL(&session_guard);
     end_locked(reason);
+    uint8_t result = last_reason;
     portEXIT_CRITICAL(&session_guard);
+    return result;
 }
 
 bool session_advance(uint8_t from, uint8_t to)

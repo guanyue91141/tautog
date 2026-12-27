@@ -103,7 +103,7 @@ impl Queue {
     fn failure(&self) -> io::Error {
         self.fault
             .as_ref()
-            .map_or_else(Device::aborted_err, super::pipeline::Fault::error)
+            .map_or_else(super::pipeline::cancelled, super::pipeline::Fault::error)
     }
     fn fail(&mut self, e: &io::Error) {
         self.fault
@@ -236,9 +236,6 @@ impl Device {
             return Ok(n as usize);
         }
         Err(io::Error::last_os_error())
-    }
-    fn aborted_err() -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionReset, "无线会话已断开")
     }
     fn reap_ndelay(&self) -> io::Result<Option<*mut Urb>> {
         let mut reaped: *mut Urb = ptr::null_mut();
@@ -431,7 +428,7 @@ mod tests {
         let mut q = Queue::default();
         q.fail(&io::Error::from_raw_os_error(libc::ENODEV));
         q.aborted = true;
-        q.fail(&Device::aborted_err());
+        q.fail(&crate::wireless::pipeline::cancelled());
         assert_eq!(
             q.prepare(0, ptr::null(), 1).unwrap_err().raw_os_error(),
             Some(libc::ENODEV)

@@ -28,8 +28,8 @@ static void bridge(void *arg)
         if (tud_mounted() && !tud_suspended()) {
             int fd = peer_socket();
             if (fd >= 0) {
-                transfer(fd);
-                close(fd);
+                bool drained = transfer(fd);
+                peer_close(fd, drained);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(BRIDGE_AP ? 100 : 500));

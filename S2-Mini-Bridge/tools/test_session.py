@@ -11,7 +11,7 @@ requests = body("bridge.h", "enum { STATUS3")
 handlers = (body("diagnostics.c", "static portMUX_TYPE") +
             body("session.c", "static portMUX_TYPE") +
             body("usb.c", "const uint8_t *tud_printer_get_device_id_cb").split("void usb_start")[0] +
-            body("bridge.c", "static bool retryable").split("static bool rx_healthy")[0])
+            body("bridge.c", "static bool retryable").split("static bool healthy")[0])
 stubs = r"""
 #include <assert.h>
 #include <stdint.h>
@@ -19,7 +19,7 @@ stubs = r"""
 #include <string.h>
 void schedule_wake(void){}
 void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
-#define BRIDGE_VERSION "0.3.3"
+#define BRIDGE_VERSION "0.3.4"
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))

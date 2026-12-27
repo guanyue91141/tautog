@@ -13,8 +13,9 @@ use windows_sys::{
     Win32::{
         Devices::{DeviceAndDriverInstallation::*, Usb::*},
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_SHARING_VIOLATION, GENERIC_READ,
-            GENERIC_WRITE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+            ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING},
         System::{
@@ -85,7 +86,7 @@ impl ReadSlot {
     fn submit(&mut self, dev: &Device) -> io::Result<()> {
         debug_assert!(!self.pending);
         if dev.aborted.load(Ordering::Acquire) {
-            return Err(Device::aborted_err());
+            return Err(super::pipeline::cancelled());
         }
         let event = self.event.as_raw_handle();
         check(unsafe { ResetEvent(event) })?;
@@ -130,7 +131,7 @@ impl ReadSlot {
             let rc = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, u32::MAX) };
             if rc != WAIT_OBJECT_0 {
                 let e = if rc == WAIT_OBJECT_0 + 1 {
-                    Device::aborted_err()
+                    super::pipeline::cancelled()
                 } else {
                     io::Error::last_os_error()
                 };
@@ -250,9 +251,6 @@ impl Device {
             )
         })
     }
-    fn aborted_err() -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionReset, "无线会话已断开")
-    }
 }
 impl Usb for Device {
     fn control(&self, request: u8, value: u16, data: &mut [u8]) -> io::Result<usize> {
@@ -273,7 +271,7 @@ impl Usb for Device {
         let mut n = 0;
         let closing = matches!(request, 0x33 | 0x38);
         if !closing && self.aborted.load(Ordering::Acquire) {
-            return Err(Self::aborted_err());
+            return Err(super::pipeline::cancelled());
         }
         let ok = unsafe {
             WinUsb_ControlTransfer(
@@ -307,7 +305,7 @@ impl Usb for Device {
         }
         let failure = match wait {
             WAIT_TIMEOUT => io::Error::new(io::ErrorKind::TimedOut, "USB 控制传输超时"),
-            x if x == WAIT_OBJECT_0 + 1 => Self::aborted_err(),
+            x if x == WAIT_OBJECT_0 + 1 => super::pipeline::cancelled(),
             _ => io::Error::last_os_error(),
         };
         unsafe {
@@ -323,16 +321,28 @@ impl Usb for Device {
             reads.replace([ReadSlot::new()?, ReadSlot::new()?]);
         }
         let slots = reads.as_mut().unwrap();
-        pipeline.read(data, |action, block| match action {
-            Action::Submit(i) => {
-                slots[i].submit(self)?;
-                Ok(0)
-            }
-            Action::Complete(i) => {
-                let n = slots[i].finish(self)?;
-                std::mem::swap(&mut slots[i].data, block);
-                Ok(n)
-            }
+        pipeline.read(data, |action, block| {
+            let result = (|| match action {
+                Action::Submit(i) => {
+                    slots[i].submit(self)?;
+                    Ok(0)
+                }
+                Action::Complete(i) => {
+                    let n = slots[i].finish(self)?;
+                    std::mem::swap(&mut slots[i].data, block);
+                    Ok(n)
+                }
+            })();
+            result.map_err(|e: io::Error| {
+                // Completion can win the wait race against abort_event.
+                if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32)
+                    && self.aborted.load(Ordering::Acquire)
+                {
+                    super::pipeline::cancelled()
+                } else {
+                    e
+                }
+            })
         })
     }
     fn summary(&self) -> String {
@@ -341,7 +351,7 @@ impl Usb for Device {
 
     fn write(&self, data: &[u8], timeout_ms: u32) -> io::Result<usize> {
         if self.aborted.load(Ordering::Acquire) {
-            return Err(Self::aborted_err());
+            return Err(super::pipeline::cancelled());
         }
         let event = create_event()?;
         let mut ov = OVERLAPPED {
@@ -378,7 +388,7 @@ impl Usb for Device {
                 CancelIoEx(self.file.as_raw_handle(), &raw mut ov);
                 WinUsb_AbortPipe(self.handle, 1);
                 let _ = WinUsb_GetOverlappedResult(self.handle, &raw mut ov, &mut n, 1);
-                Err(Self::aborted_err())
+                Err(super::pipeline::cancelled())
             },
             WAIT_TIMEOUT => unsafe {
                 CancelIoEx(self.file.as_raw_handle(), &raw mut ov);

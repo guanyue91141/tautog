@@ -3,10 +3,33 @@ import unittest
 import struct
 import bridge
 import ctypes
+import duplex
+import hashlib
+import package_pair
 from unittest.mock import patch, Mock
 
 
 class Protocol(unittest.TestCase):
+    def test_image_must_match_elf_and_role(self):
+        ap = b"\0esp_wifi_ap_get_sta_list\0"
+        sta = b"\0station_ready\0"
+        for role, elf, wrong in (("ap", ap, sta), ("station", sta, ap)):
+            image = bytes(176) + hashlib.sha256(elf).digest()
+            package_pair.validate_role(role, image, elf)
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                package_pair.validate_role(role, image, wrong)
+            with self.assertRaisesRegex(ValueError, "board role"):
+                package_pair.validate_role(role, bytes(176) + hashlib.sha256(wrong).digest(), wrong)
+
+    def test_duplex_error_cancels_pending_readers(self):
+        devices = [Mock(), Mock()]
+        devices[0].write.side_effect = OSError("disconnected")
+        with duplex.ThreadPoolExecutor(4) as pool:
+            with self.assertRaisesRegex(OSError, "disconnected"):
+                duplex.exercise(pool, devices, 16384, None, 2)
+        for device in devices:
+            device.read.assert_not_called()
+
     def test_windows_paths_check_hardware_id(self):
         good = r"\\?\USB#VID_03F0&PID_52B1#1234#{guid}"
         paths = [good.replace("03F0", "0001"), good.replace("52B1", "52B10"), good]
@@ -97,9 +120,9 @@ class Protocol(unittest.TestCase):
 
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.3", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.4", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.3 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.3.4 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad

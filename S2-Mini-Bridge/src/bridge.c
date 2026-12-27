@@ -127,9 +127,11 @@ static bool gate_step(int fd, gate_t *g, snapshot_t s)
 typedef struct {
     bool waiting;
     TickType_t since, checked;
-} rx_watch_t;
+} progress_t;
 
-static bool rx_healthy(rx_watch_t *watch, int fd, bool stalled)
+// Each direction owns one bounded pending block. Only actual progress in
+// that direction resets its clock. Idle sessions have no pending bytes.
+static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason)
 {
     if (!stalled) {
         watch->waiting = false;
@@ -141,10 +143,12 @@ static bool rx_healthy(rx_watch_t *watch, int fd, bool stalled)
         watch->since = watch->checked = now;
     }
     if ((TickType_t)(now - watch->since) >= pdMS_TO_TICKS(15000)) {
-        session_end(END_USB_STALL);
+        session_end(reason);
         return false;
     }
-    if ((TickType_t)(now - watch->checked) < pdMS_TO_TICKS(100)) return true;
+    // The regular receive path already observes socket errors and FIN.
+    if (reason != END_USB_STALL ||
+        (TickType_t)(now - watch->checked) < pdMS_TO_TICKS(100)) return true;
     watch->checked = now;
     int error = 0;
     socklen_t size = sizeof(error);
@@ -155,7 +159,7 @@ static bool rx_healthy(rx_watch_t *watch, int fd, bool stalled)
     return n > 0 || (n < 0 && retryable());
 }
 
-void transfer(int fd)
+bool transfer(int fd)
 {
     int one = 1, idle = 4, probes = 3;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -164,10 +168,10 @@ void transfer(int fd)
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &one, sizeof(one));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
     uint8_t generation[16], key[32];
-    if (!establish(fd, generation, key)) return;
+    if (!establish(fd, generation, key)) return false;
     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || !tud_mounted() || tud_suspended()) {
         mbedtls_platform_zeroize(key, sizeof(key));
-        return;
+        return false;
     }
 
     // One owner per FIFO. Keep unsent tails instead of dropping short writes.
@@ -175,11 +179,11 @@ void transfer(int fd)
     static uint8_t tx[BRIDGE_CHUNK], rx[BRIDGE_CHUNK];
     size_t sent = 0, got = 0, tx_size = 0, rx_size = 0;
     gate_t gate = {0};
-    rx_watch_t watch = {0};
+    progress_t to_usb = {0}, to_tcp = {0};
     bool started = false, measuring = false;
     TickType_t slice = 0;
     uint32_t bytes = 0;
-    bool usb_full = false, tcp_wait = false;
+    bool usb_full = false;
     report_link(generation, key);
     mbedtls_platform_zeroize(key, sizeof(key));
     ESP_LOGI(TAG, "connected");
@@ -213,22 +217,24 @@ void transfer(int fd)
             session_end(END_CLOSE);
             break;
         }
+        bool blocked = false;
         if (sent < tx_size) {
             int n = send(fd, tx + sent, tx_size - sent, 0);
             if (n == 0 || (n < 0 && !retryable())) break;
             if (n > 0) {
                 bytes += n;
                 sent += n;
-                if (measuring && tcp_wait) perf_wait(false);
                 diag_add(TCP_TX, n);
                 progressed = true;
-                tcp_wait = false;
-            } else if (!tcp_wait && errno != EINTR) {
-                diag_add(TCP_WAIT, 1);
-                tcp_wait = true;
-                if (measuring) perf_wait(true);
+            } else {
+                blocked = true;
             }
         }
+        if (blocked != to_tcp.waiting) {
+            if (blocked) diag_add(TCP_WAIT, 1);
+            if (measuring) perf_wait(blocked);
+        }
+        if (!healthy(&to_tcp, fd, blocked, END_TCP_STALL)) break;
         if (!draining && got == rx_size) {
             int n = recv(fd, rx, sizeof(rx), 0);
             if (n == 0 || (n < 0 && !retryable())) break;
@@ -261,7 +267,7 @@ void transfer(int fd)
             }
             tud_printer_write_flush();
         }
-        if (!rx_healthy(&watch, fd, stalled)) break;
+        if (!healthy(&to_usb, fd, stalled, END_USB_STALL)) break;
         if (measuring) perf_sample(false);
         TickType_t now = xTaskGetTickCount();
         if (bytes >= 32768 || (TickType_t)(now - slice) >= pdMS_TO_TICKS(4)) {
@@ -278,6 +284,7 @@ void transfer(int fd)
         }
     }
     if (measuring) perf_sample(true);
-    session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
+    uint8_t reason = session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
     report_link(NULL, NULL);
+    return reason == END_CLOSE;
 }
