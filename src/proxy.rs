@@ -330,6 +330,25 @@ impl MuxSender {
         true
     }
 
+    // The mux reader cannot wait for space that only the peer's reader
+    // can free. Keep reply order with a bounded control reserve.
+    fn reply(&self, kind: u8, id: StreamId, err: Option<u8>) -> io::Result<()> {
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap();
+        if q.closed || q.finishing.is_some() {
+            return Ok(());
+        }
+        if q.high.len() >= 2 * HIGH_LIMIT {
+            return Err(io::Error::other("代理控制回复队列已满"));
+        }
+        let mut frame = vec![kind];
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend(err);
+        q.high.push_back(frame);
+        cv.notify_all();
+        Ok(())
+    }
+
     pub fn send_ctrl(&self, kind: u8, id: StreamId) -> bool {
         let mut frame = Vec::with_capacity(PROXY_HEADER);
         frame.push(kind);
@@ -826,7 +845,7 @@ impl ProxyHub {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "无效代理流号"));
         }
         match kind {
-            FRAME_PROXY_OPEN => self.on_open(id, body),
+            FRAME_PROXY_OPEN => self.on_open(id, body)?,
             FRAME_PROXY_OK if is_valid_bound(body) => {
                 if let Some(s) = self.get(id)
                     && let Some(tx) = s.open_tx.lock().unwrap().take()
@@ -858,7 +877,8 @@ impl ProxyHub {
                             .rx_bytes
                             .fetch_add(body.len() as u64, Ordering::Relaxed);
                     } else {
-                        self.remove_and_close(id, true);
+                        self.remove_and_close(id, false);
+                        self.sender.reply(FRAME_PROXY_CLOSE, id, None)?;
                     }
                 }
             }
@@ -871,7 +891,8 @@ impl ProxyHub {
                         .as_ref()
                         .is_some_and(|tx| tx.push(&[]));
                     if !delivered {
-                        self.remove_and_close(id, true);
+                        self.remove_and_close(id, false);
+                        self.sender.reply(FRAME_PROXY_CLOSE, id, None)?;
                     }
                 }
             }
@@ -895,18 +916,15 @@ impl ProxyHub {
         Ok(())
     }
 
-    fn on_open(&self, id: StreamId, body: &[u8]) {
+    fn on_open(&self, id: StreamId, body: &[u8]) -> io::Result<()> {
         if !self.server || !self.allow_proxy {
-            self.sender.send_err(id, 0x02);
-            return;
+            return self.sender.reply(FRAME_PROXY_ERR, id, Some(0x02));
         }
         let Ok(target) = parse_open_body(body) else {
-            self.sender.send_err(id, 0x08);
-            return;
+            return self.sender.reply(FRAME_PROXY_ERR, id, Some(0x08));
         };
         let Some(handle) = self.register_server_stream(id) else {
-            self.sender.send_err(id, 0x01);
-            return;
+            return self.sender.reply(FRAME_PROXY_ERR, id, Some(0x01));
         };
         let hub = self.clone();
         thread::spawn(move || {
@@ -942,6 +960,7 @@ impl ProxyHub {
             eprintln!("代理连接 #{id}  {}", target.display());
             hub.spawn_bridge_threads(id, handle, out_rx, shared_tcp);
         });
+        Ok(())
     }
 
     fn spawn_bridge_threads(
@@ -1376,6 +1395,22 @@ mod tests {
         assert_eq!(sender.recv_next().unwrap(), [FRAME_END]);
     }
 
+    #[test]
+    fn receive_path_never_waits_on_full_outbound_queue() {
+        let sender = MuxSender::new();
+        let hub = ProxyHub::new(sender.clone(), Arc::new(Stats::default()), true, false, 8);
+        for _ in 0..HIGH_LIMIT {
+            assert!(sender.send_term(b"x"));
+        }
+        for _ in 0..HIGH_LIMIT {
+            hub.handle_frame(FRAME_PROXY_OPEN, &1u64.to_be_bytes())
+                .unwrap();
+        }
+        assert!(
+            hub.handle_frame(FRAME_PROXY_OPEN, &1u64.to_be_bytes())
+                .is_err()
+        );
+    }
     #[test]
     fn terminal_credit_bypasses_full_frame_queue() {
         let sender = MuxSender::new();

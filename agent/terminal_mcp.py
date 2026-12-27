@@ -3,51 +3,81 @@ import json
 import asyncio
 import re
 import secrets
-import shlex
+import ctypes
+import hmac
+import os
 import subprocess
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
-import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 
 CLIENT = Path(__file__).with_name("bt-ssh.exe")
-MAX_OUTPUT = 65536
-CLOSE_TIMEOUT = 3.5
-# Rust enforces the saved limit separately for transport, authentication
-# and PTY confirmation. Leave extra time for USB discovery and sync.
-CONNECT_WATCHDOG = 3 * 90 + 30
-SHELL_TIMEOUT = 45
-END_REASONS = (
-    "Stopped", "Peer", "Shell", "Missing", "Transport", "Timeout", "Authentication",
-    "Permission", "Protocol", "ShellFailed", "Configuration", "Worker",
-)
+REVOKE_TIMEOUT = 5
 
 
-def event_object(pairs):
-    event = dict(pairs)
-    if len(event) != len(pairs) or event.keys() != {"id", "phase", "end", "proxy", "message"}:
-        raise ValueError("会话事件字段无效")
-    return event
+def endpoint():
+    if os.name == "nt":
+        session = ctypes.c_ulong()
+        if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
+            raise ctypes.WinError()
+        root = Path(os.environ["LOCALAPPDATA"])
+        number = session.value
+    else:
+        root = Path(os.getenv("XDG_CONFIG_HOME", ""))
+        if not root.is_absolute():
+            root = Path.home() / ".config"
+        number = 0
+    return root / "tautog" / "ipc" / f"desktop-{number}.json"
 
 
-async def discard(stream):
-    while await stream.read(8192):
-        pass
+def unique(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("重复的接口字段")
+    return obj
+
+
+async def attach(path):
+    info = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    if (type(info) is not dict or info.keys() != {"version", "port", "key"}
+            or type(info["version"]) is not int or info["version"] != 2
+            or type(info["port"]) is not int or not 0 < info["port"] <= 65535
+            or type(info["key"]) is not list or len(info["key"]) != 32
+            or not all(type(n) is int and 0 <= n < 256 for n in info["key"])):
+        raise ConnectionError("桌面接口格式错误")
+    key = bytes(info["key"])
+    reader, writer = await asyncio.open_connection("127.0.0.1", info["port"], limit=512 * 1024)
+    try:
+        nonce = secrets.token_bytes(32)
+        writer.write(nonce)
+        await writer.drain()
+        reply = await asyncio.wait_for(reader.readexactly(64), 4)
+        challenge = nonce + reply[:32]
+        if not hmac.compare_digest(hmac.digest(key, bytes([1]) + challenge, "sha256"), reply[32:]):
+            raise ConnectionError("无法确认本机桌面终端身份，请检查桌面版本和本机端点是否有效")
+        writer.write(hmac.digest(key, bytes([2]) + challenge, "sha256"))
+        await writer.drain()
+        return reader, writer
+    except BaseException:
+        writer.close()
+        raise
 
 
 class Terminal:
     def __init__(self):
-        self.worker = None
+        self.reader = self.writer = None
+        self.joined = False
+        self.revocation = None
         self.lock = asyncio.Lock()
         self.generation = 0
         # None -> starting -> None must never resurrect a queued request.
         self.epoch = object()
         self.operation = None
-        self.stderr_task = None
 
     @asynccontextmanager
     async def transaction(self):
@@ -61,6 +91,8 @@ class Terminal:
             self.operation = asyncio.current_task()
             try:
                 yield
+                if ticket != self.generation:
+                    raise ConnectionError("终端请求已取消")
             except asyncio.CancelledError as exc:
                 if ticket != self.generation:
                     raise ConnectionError("终端请求已取消") from exc
@@ -70,175 +102,143 @@ class Terminal:
 
     async def disconnect(self):
         self.generation += 1
-        if self.operation is not None:
+        # close() shields the desktop acknowledgement and defers cancellation.
+        if self.operation is not None and not self.operation.cancelling():
             self.operation.cancel()
         async with self.lock:
             await self.close()
 
     def connected(self):
-        return self.worker is not None and self.worker.returncode is None
+        return self.joined and not self.reader.at_eof() and self.reader.exception() is None
+
+    async def current(self):
+        if not self.connected():
+            return False
+        try:
+            result = await self.request(2, op="Status")
+            if result.keys() == {"connected"} and result["connected"] is True:
+                return True
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        except (OSError, ValueError):
+            pass
+        await self.close()
+        return False
+
+    @staticmethod
+    async def revoke(reader, writer):
+        try:
+            # A half-close is cancellation, even with an outstanding Run.
+            # Only server EOF confirms the desktop dispatch gate has closed.
+            if reader.at_eof():
+                return
+            writer.write_eof()
+            async with asyncio.timeout(REVOKE_TIMEOUT):
+                while await reader.read(8192):
+                    pass
+        finally:
+            writer.close()
 
     async def close(self):
-        try:
-            await self._close_worker()
-        finally:
-            # Also invalidate requests queued during spawn or teardown when
-            # no worker was published. Explicit disconnect cancels immediately.
-            self.epoch = object()
-
-    async def _close_worker(self):
-        p, self.worker = self.worker, None
-        if p is None:
-            return
-        # MCP uses level-triggered cancellation. Complete teardown under the
-        # session lock before propagating cancellation or allowing a new open.
-        with anyio.CancelScope(shield=True):
-            task = asyncio.create_task(self._reap(p))
-            cancelled = None
-            while not task.done():
+        self.epoch = object()
+        self.joined = False
+        if self.writer is not None:
+            self.revocation = asyncio.create_task(self.revoke(self.reader, self.writer))
+            self.reader = self.writer = None
+        if self.revocation is not None:
+            task = self.revocation
+            # A second disconnect or the caller's own deadline may race
+            # cleanup. Finish observing the same fence before propagating
+            # cancellation. Missing confirmation takes precedence.
+            deferred = None
+            while True:
                 try:
                     await asyncio.shield(task)
+                    break
                 except asyncio.CancelledError as exc:
-                    # Native asyncio cancellations can arrive more than once.
-                    cancelled = exc
-            task.result()
-            if cancelled is not None:
-                raise cancelled
+                    if task.cancelled():
+                        raise ConnectionError("未收到桌面撤销确认，请检查共享状态") from exc
+                    deferred = exc
+                except (OSError, RuntimeError) as exc:
+                    raise ConnectionError("未收到桌面撤销确认，请检查共享状态") from exc
+            self.revocation = None
+            if deferred is not None:
+                raise deferred
 
-    async def _reap(self, p):
-        # EOF requests the same bounded shutdown used by a terminal client.
-        # Drain both pipes even after a command timeout or output overflow.
-        p.stdin.close()
-        stderr, self.stderr_task = self.stderr_task, None
-        readers = asyncio.gather(discard(p.stdout), stderr or discard(p.stderr),
-                                 return_exceptions=True)
-        try:
-            # Process exit and pipe EOF can arrive in either order. A child
-            # inheriting an output handle must not hold the MCP lock forever.
-            await asyncio.wait_for(asyncio.gather(p.wait(), readers), CLOSE_TIMEOUT)
-        except TimeoutError:
-            if p.returncode is None:
-                try:
-                    p.kill()
-                except ProcessLookupError:
-                    pass
-            # CPython's high-level Process exposes no public pipe close API.
-            # Release our read handles even if another process owns a writer.
-            transport = getattr(p, "_transport", None)
-            if transport is not None:
-                for fd in (1, 2):
-                    pipe = transport.get_pipe_transport(fd)
-                    if pipe is not None:
-                        pipe.close()
-            await asyncio.wait_for(p.wait(), 1)
-
-    async def send(self, data):
-        self.worker.stdin.write(data)
-        await self.worker.stdin.drain()
+    async def request(self, seconds, **packet):
+        async with asyncio.timeout(seconds + 2):
+            self.writer.write(json.dumps(packet, ensure_ascii=False).encode() + b"\n")
+            await self.writer.drain()
+            raw = await self.reader.readline()
+        if not raw or not raw.endswith(b"\n"):
+            raise ConnectionError("桌面共享已关闭")
+        response = json.loads(raw, object_pairs_hook=unique)
+        if type(response) is dict:
+            if response.keys() == {"error"} and type(response["error"]) is str:
+                raise ConnectionError(response["error"])
+            if response.keys() == {"ok"} and type(response["ok"]) is dict:
+                return response["ok"]
+        raise ConnectionError("桌面响应格式错误")
 
     async def connect(self, pin):
-        if self.connected():
-            raise ValueError("已有连接，请先断开")
-        if pin and not re.fullmatch(r"[0-9]{6}", pin):
-            raise ValueError("需要六位配对码，保留前导零")
-        await self.close()
-        # Process creation may already have acquired OS resources when
-        # cancellation arrives. Take ownership before delivering cancellation.
+        if pin and not re.fullmatch("[0-9]{6}", pin):
+            raise ValueError("请输入六位配对码")
+        ticket = self.generation
+        if await self.current():
+            if pin:
+                raise ValueError("已共享，请勿重复传入配对码")
+            return
+        if self.revocation is not None and self.revocation.done():
+            if not self.revocation.cancelled():
+                self.revocation.exception()
+            self.revocation = None
+        if self.writer is not None or self.revocation is not None:
+            await self.close()
+        # A stale Status can require a full revoke before reattaching.
+        if ticket != self.generation:
+            raise ConnectionError("终端请求已取消")
         try:
-            with anyio.CancelScope(shield=True):
-                spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                    str(CLIENT), "--terminal", *(["--pin-stdin"] if pin else []),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NO_WINDOW, limit=MAX_OUTPUT,
-                ))
-                cancelled = None
-                while not spawn.done():
-                    try:
-                        await asyncio.shield(spawn)
-                    except asyncio.CancelledError as exc:
-                        cancelled = exc
-                self.worker = spawn.result()
-                self.epoch = object()
-                if cancelled is not None:
-                    raise cancelled
+            path = endpoint()
             try:
-                async with asyncio.timeout(CONNECT_WATCHDOG):
-                    if pin:
-                        await self.send(pin.encode("ascii"))
-                    await self.wait_active()
-            except TimeoutError as exc:
-                raise ConnectionError("客户端连接超时，请检查设备与服务端状态") from exc
-            async with asyncio.timeout(SHELL_TIMEOUT):
-                # SESSION3 Active is emitted after the encrypted PTY confirmation.
-                # A shell may have an empty prompt, so do not wait for a banner.
-                self.stderr_task = asyncio.create_task(discard(self.worker.stderr))
-                await self.send(
-                    b"stty -echo -onlcr && printf '\\036ready\\037' && "
-                    b"exec env HISTFILE=/dev/null PS1= "
-                    b"/bin/bash --noprofile --norc --noediting\r"
-                )
-                await self.worker.stdout.readuntil(b"\x1eready\x1f")
-                # Confirm the replacement shell is actually accepting commands.
-                probe = await self.execute(":", 10)
-                if probe["exit_code"] != 0:
-                    raise ConnectionError("远端 Bash 初始化失败")
+                self.reader, self.writer = await attach(path)
+            except (FileNotFoundError, ConnectionRefusedError):
+                subprocess.Popen([str(CLIENT)], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 close_fds=True, creationflags=0x208 if os.name == "nt" else 0)
+                async with asyncio.timeout(20):
+                    while True:
+                        await asyncio.sleep(.2)
+                        try:
+                            self.reader, self.writer = await attach(path)
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            continue
+            result = await self.request(360, op="Join", pin=pin)
+            if result.keys() != {"connected"} or result["connected"] is not True:
+                raise ConnectionError("桌面未确认共享")
+            self.joined = True
         except BaseException:
             await self.close()
             raise
 
-    async def wait_active(self):
-        try:
-            while True:
-                message = await self.worker.stderr.readline()
-                if not message:
-                    raise ConnectionError("连接已结束")
-                if message.startswith("错误：".encode()):
-                    raise ConnectionError(message.decode(errors="replace").strip())
-                if message.startswith(b"[SESSION3] "):
-                    event = json.loads(message.split(b" ", 1)[1], object_pairs_hook=event_object)
-                    if (not isinstance(event, dict)
-                            or type(event["id"]) is not int or not 0 <= event["id"] < 2**64
-                            or event["phase"] not in ("Connecting", "Authenticating", "Active", "Closing")
-                            or not isinstance(event["message"], str)
-                            or (event["proxy"] is not None and type(event["proxy"]) is not bool)):
-                        raise ValueError
-                    if event["phase"] == "Closing":
-                        if event["end"] not in END_REASONS:
-                            raise ValueError
-                        raise ConnectionError(event["message"] or "终端已断开")
-                    if event["end"] is not None:
-                        raise ValueError
-                    if event["phase"] == "Active":
-                        return
-        except ValueError as exc:
-            raise ConnectionError("客户端会话状态无效或过长，请检查客户端版本") from exc
-
-    async def execute(self, command, timeout):
+    async def execute(self, command, deadline_ms):
         if not self.connected():
-            raise ConnectionError("未连接，请先调用 terminal_connect")
-        if type(timeout) is not int or not 1 <= timeout <= 45:
-            raise ValueError("超时范围为 1 到 45 秒")
-        if not command.strip() or any(ord(c) < 32 or ord(c) == 127 for c in command):
-            raise ValueError("请输入单行命令")
-        token = secrets.token_hex(12)
-        # Background children can outlive bash -c. Keep this command's pipe
-        # open until every writer finishes, within the same command timeout.
-        line = (
-            f"printf '\\036{token}\\037'; /bin/bash -c {shlex.quote(command)} </dev/null 2>&1 | /bin/cat; "
-            f"printf '\\036{token}:%d\\037' \"${{PIPESTATUS[0]}}\"\r"
-        ).encode()
-        if len(line) > 4000:
-            raise ValueError("命令超出终端单行长度限制")
+            raise ConnectionError("未连接，请先申请桌面共享")
+        if (not command.strip() or len(command.encode()) > 4000
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", command)):
+            raise ValueError("仅接受 1 至 4000 字节的单行命令")
+        remaining = (deadline_ms - time.time_ns() // 1_000_000) / 1000
+        if remaining <= 0:
+            raise ConnectionError("排队超时，命令未发送")
         try:
-            async with asyncio.timeout(timeout):
-                await self.send(line)
-                await self.worker.stdout.readuntil(b"\x1e" + token.encode() + b"\x1f")
-                data = await self.worker.stdout.readuntil(b"\x1e" + token.encode() + b":")
-                status = await self.worker.stdout.readuntil(b"\x1f")
-                return {"output": data[:-(len(token) + 2)].decode(errors="replace"),
-                        "exit_code": int(status[:-1])}
+            result = await self.request(remaining, op="Run", command=command, deadline_ms=deadline_ms)
+            if (result.keys() != {"output", "exit_code"} or type(result["output"]) is not str
+                    or len(result["output"].encode()) > 65536 or type(result["exit_code"]) is not int
+                    or not 0 <= result["exit_code"] <= 255):
+                raise ConnectionError("桌面命令结果格式错误")
+            return result
         except BaseException:
-            # Never let late output from an interrupted command reach the next call.
             await self.close()
             raise
 
@@ -280,20 +280,20 @@ app = TerminalServer("tautog", lifespan=lifespan, log_level="WARNING")
 @app.tool()
 async def terminal_status() -> dict:
     """查看当前 MCP 终端会话是否已连接。"""
-    async with terminal.lock:
+    if terminal.lock.locked():
         return {"connected": terminal.connected()}
+    async with terminal.transaction():
+        return {"connected": await terminal.current()}
 
 
 @app.tool()
 async def terminal_connect(pin: str = "") -> dict:
-    """按上位机已保存的设备设置连接远端 Bash。通常无需参数。仅未记住固定码时传入六位 pin，保留前导零。"""
+    """请求本机用户批准共享桌面上的 Bash。如未连接将使用选定设备，蓝牙可传六位固定码。"""
     async with terminal.transaction():
         try:
             await terminal.connect(pin)
-        except asyncio.LimitOverrunError as e:
-            raise ConnectionError("远端登录输出超过 64 KiB，连接已关闭") from e
         except (TimeoutError, asyncio.IncompleteReadError) as e:
-            raise ConnectionError("终端未就绪，请检查服务端是否选择 Bash 并开启监听") from e
+            raise ConnectionError("请检查桌面授权和远端 Bash 是否就绪") from e
         return {"connected": True}
 
 
@@ -301,21 +301,23 @@ async def terminal_connect(pin: str = "") -> dict:
 async def terminal_run(
     command: str, timeout: Annotated[int, Field(strict=True, ge=1, le=45)] = 20,
 ) -> dict:
-    """在远端终端以当前账户运行单行非交互 Bash 命令。每次独立，返回合并输出和退出码。超时或输出超过 64 KiB 时断开。"""
-    async with terminal.transaction():
-        try:
-            return await terminal.execute(command, timeout)
-        except TimeoutError as e:
-            raise ConnectionError("命令超时，连接已关闭") from e
-        except asyncio.LimitOverrunError as e:
-            raise ConnectionError("输出超过 64 KiB，连接已关闭") from e
-        except asyncio.IncompleteReadError as e:
-            raise ConnectionError("远端终端已断开") from e
+    """提交共享 Bash 单行非交互命令，保留目录及环境。请勿改提示符。排队计入超时，超时离开共享，运行中命令可继续。"""
+    acquired = False
+    deadline_ms = time.time_ns() // 1_000_000 + timeout * 1000
+    try:
+        async with asyncio.timeout(timeout):
+            async with terminal.transaction():
+                acquired = True
+                return await terminal.execute(command, deadline_ms)
+    except TimeoutError as e:
+        if acquired:
+            raise ConnectionError("请求超时，已退出共享，已发送的命令可能仍在运行") from e
+        raise ConnectionError("排队超时，命令未发送") from e
 
 
 @app.tool()
 async def terminal_disconnect() -> dict:
-    """取消正在执行及排队的终端请求，关闭当前会话。下次连接时重新读取上位机的设置。"""
+    """取消排队的 Agent 请求并退出共享，保留人工终端、运行中的命令和代理。"""
     await terminal.disconnect()
     return {"connected": False}
 

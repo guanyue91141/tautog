@@ -225,10 +225,11 @@ dependencies = [
 
 [[package]]
 name = "bt-ssh"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "egui-winit",
+ "hmac",
  "libc",
  "portable-pty",
  "rand",
@@ -236,9 +237,12 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
+ "sha2",
  "snow",
  "spake2",
  "vt100",
+ "unicode-width 0.2.3",
+ "vte",
  "windows-sys 0.61.2",
  "zeroize",
 ]

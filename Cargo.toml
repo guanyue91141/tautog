@@ -1,16 +1,21 @@
 [package]
 name = "bt-ssh"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 
 [features]
 default = ["gui"]
 gui = [
+    "dep:unicode-width", "dep:vte", "dep:hmac", "dep:sha2",
     "dep:eframe", "dep:egui-winit", "dep:vt100", "dep:raw-window-handle", "dep:rustix",
-    "windows-sys/Win32_UI_WindowsAndMessaging",
+    "windows-sys/Win32_UI_WindowsAndMessaging","windows-sys/Win32_System_RemoteDesktop",
 ]
 
 [dependencies]
+unicode-width = {version="0.2",optional=true}
+vte = { version = "0.15", optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
 portable-pty = "0.9"
 spake2 = "0.4"
 snow = "0.9"

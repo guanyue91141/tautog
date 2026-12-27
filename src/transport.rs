@@ -18,7 +18,7 @@ use std::{
 type Cipher = Arc<Mutex<snow::TransportState>>;
 const MAX: usize = 8192;
 use crate::proxy::{FRAME_ACK, FRAME_END, FRAME_TERM_WINDOW, PtyInput};
-const S2_PROLOGUE: &[u8] = b"tautog/s2/v3.2";
+const S2_PROLOGUE: &[u8] = b"tautog/s2/v3.3";
 const PROTO_TERM: &[u8] = b"terminal";
 const PROTO_MUX: &[u8] = b"tautog/mux/v4";
 
@@ -88,7 +88,7 @@ fn handshake(
     let key = state
         .finish(&recv(stream)?)
         .map_err(|_| HandshakeError::Rejected)?;
-    noise(stream, &key, b"tautog/v3.2", server, proxy_flag)
+    noise(stream, &key, b"tautog/v3.3", server, proxy_flag)
 }
 
 fn noise(
@@ -606,13 +606,15 @@ fn confirm_terminal(
     key: &Cipher,
     cancel: &Arc<Cancellation>,
     wait: u8,
-) -> Result<(), Outcome> {
+) -> Result<[u8; 16], Outcome> {
     let confirm = with_timeout(cancel, wait, "等待终端启动超时", || {
         receive_record(link, key)
     })
     .map_err(io_failure)?;
     match confirm.as_slice() {
-        b"ready" => Ok(()),
+        bytes if bytes.len() == 21 && bytes.starts_with(b"ready") => {
+            Ok(bytes[5..].try_into().unwrap())
+        }
         b"failed" => {
             cleanup_until(cancel, Duration::from_secs(3), || {
                 send_record(link, key, &[FRAME_ACK])?;
@@ -781,7 +783,14 @@ impl SessionRuntime {
             terminal(link, key, self.kib, shell, allowed, cancel)
         } else {
             // The encrypted confirmation is written only after PTY creation succeeds.
-            confirm_terminal(&mut link, &key, cancel, self.wait)?;
+            let tag = confirm_terminal(&mut link, &key, cancel, self.wait)?;
+            if std::env::var_os("TAUTOG_SESSION").is_some() {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(&tag)
+                    .and_then(|()| stdout.flush())
+                    .map_err(io_failure)?;
+            }
             emit(Phase::Active, None, allowed, "已接入远程终端");
             let io = Streams {
                 reader: input,
@@ -843,6 +852,31 @@ fn pump<R: Read + Send + 'static, W: Write + Send + 'static>(
     }
     result.map(|_| ())
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn bash_prompts(cmd: &mut CommandBuilder, token: u128) {
+    // PS1 can be redrawn without completing a command. Emit ready only
+    // from PROMPT_COMMAND. A user-initiated Readline binding independently
+    // clears the actual input line and acknowledges this handoff's ID.
+    let tag = format!("{token:032x}");
+    cmd.arg("--norc");
+    let setup = r#"export -n PS0 PS1 PS2 PROMPT_COMMAND
+__tautog_release() {
+    local id
+    READLINE_LINE=
+    READLINE_POINT=0
+    if IFS= builtin read -rsN 16 -t 2 id && [[ $id =~ ^[0-9a-f]{16}$ ]]; then
+        builtin printf '\033]777;@TAG@;release;%s\007' "$id"
+    fi
+}
+builtin bind -x '"\C-x\C-]":__tautog_release'
+PROMPT_COMMAND='builtin printf "\033]777;@TAG@;ready;%s\007" "$?"'
+builtin printf '\033]777;@TAG@;ready;0\007'"#;
+    cmd.env("PROMPT_COMMAND", setup.replace("@TAG@", &tag));
+    cmd.env("PS0", format!(r"\e]777;{tag};begin\a"));
+    cmd.env("PS1", r"\u@\h:\w\$ ");
+    cmd.env("PS2", format!(r"\[\e]777;{tag};more\a\]> "));
+}
+
 fn terminal(
     mut link: Connection,
     key: Cipher,
@@ -851,6 +885,11 @@ fn terminal(
     allowed: Option<bool>,
     cancel: &Arc<Cancellation>,
 ) -> Result<(), Outcome> {
+    let token = if cfg!(target_os = "linux") && shell == 0 {
+        rand::random::<u128>().max(1)
+    } else {
+        0
+    };
     let create = || -> io::Result<_> {
         #[cfg(target_os = "linux")]
         let programs = ["/bin/bash", "/bin/zsh", "/bin/sh"];
@@ -858,7 +897,12 @@ fn terminal(
         let programs = ["cmd.exe", "powershell.exe", "powershell.exe"];
         let mut cmd = CommandBuilder::new(programs[shell as usize]);
         #[cfg(target_os = "linux")]
-        cmd.arg("-i");
+        {
+            if shell == 0 {
+                bash_prompts(&mut cmd, token);
+            }
+            cmd.arg("-i");
+        }
         #[cfg(all(test, target_os = "linux"))]
         cmd.env("HISTFILE", "/dev/null");
         #[cfg(windows)]
@@ -899,7 +943,9 @@ fn terminal(
         notify_failure(&mut link, &key, cancel);
         (End::ShellFailed, format!("终端启动失败：{e}"))
     })?;
-    let confirmation = send_record(&mut link, &key, b"ready");
+    let mut ready = b"ready".to_vec();
+    ready.extend_from_slice(&token.to_be_bytes());
+    let confirmation = send_record(&mut link, &key, &ready);
     // ConPTY can retain the output pipe after CMD has exited. Observe the
     // actual process and release its console while the output reader drains.
     let (stop_child, finish) = mpsc::channel::<()>();
@@ -996,7 +1042,10 @@ mod tests {
                 result.unwrap();
             });
             let (key, _) = noise(&mut client, &*ck, S2_PROLOGUE, false, false).unwrap();
-            assert_eq!(receive_record(&mut client, &key).unwrap(), b"ready");
+            let ready = receive_record(&mut client, &key).unwrap();
+            assert_eq!(ready.len(), 21);
+            assert_eq!(&ready[..5], b"ready");
+            assert_ne!(&ready[5..], &[0; 16]);
             let _ = receive_record(&mut client, &key).unwrap();
             let line = format!("\x01trap '' HUP\rprintf ok > {}", marker.display());
             send_record(&mut client, &key, line.as_bytes()).unwrap();
@@ -1338,7 +1387,9 @@ mod tests {
         let mut buf = [0; MAX];
         let ready = recv(&mut client).unwrap();
         let n = key.lock().unwrap().read_message(&ready, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"ready");
+        assert_eq!(n, 21);
+        assert_eq!(&buf[..5], b"ready");
+        assert_eq!(buf[5..n] != [0; 16], cfg!(target_os = "linux"));
         #[cfg(windows)]
         let command = b"\x01echo V3-%NUMBER_OF_PROCESSORS%-OK\r";
         #[cfg(target_os = "linux")]

@@ -1,5 +1,8 @@
 use crate::lifecycle::{End, Phase, SessionSupervisor};
+mod broker;
+mod console;
 mod device;
+mod history;
 mod input;
 #[cfg(target_os = "linux")]
 #[path = "instance_linux.rs"]
@@ -8,6 +11,7 @@ mod instance;
 #[path = "instance_windows.rs"]
 mod instance;
 mod session;
+mod sharing;
 pub(super) mod terminal;
 use crate::wireless::{self, Board};
 use eframe::egui::*;
@@ -179,6 +183,7 @@ enum Refresh {
 }
 
 struct App {
+    sharing: sharing::Sharing,
     cfg: Config,
     info: device::Info,
     scan: Option<(Purpose, Scan)>,
@@ -213,7 +218,11 @@ struct App {
 impl App {
     fn new(ctx: &Context) -> Self {
         setup(ctx);
-        Self::startup(ctx, Config::load())
+        let mut app = Self::startup(ctx, Config::load());
+        if app.load_error.is_none() {
+            app.listen(ctx)
+        }
+        app
     }
     fn startup(ctx: &Context, loaded: io::Result<Config>) -> Self {
         match loaded {
@@ -232,6 +241,7 @@ impl App {
     fn from_config(cfg: Config) -> Self {
         Self {
             cfg,
+            sharing: Default::default(),
             info: Default::default(),
             scan: None,
             adapter_result: None,
@@ -671,7 +681,12 @@ impl App {
                             };
                             self.note(format!("{}{extra}", ev.message), false);
                         }
-                        if self.active && !server && self.remember && !self.cfg.wireless {
+                        if self.active
+                            && !server
+                            && self.remember
+                            && !self.cfg.wireless
+                            && !self.sharing.supplied_pin
+                        {
                             self.cfg.remember(Some(&self.code));
                             self.record_save(persist(&self.cfg));
                         }
@@ -730,13 +745,18 @@ impl App {
         self.launch(ctx)
     }
     fn launch(&mut self, ctx: &Context) {
+        self.launch_with_pin(ctx, None)
+    }
+    fn launch_with_pin(&mut self, ctx: &Context, pin: Option<&str>) {
+        self.sharing.draft.clear();
+        self.sharing.supplied_pin = pin.is_some();
         let id = self.supervisor.start(self.cfg.server);
         let code = if self.cfg.wireless {
             ""
         } else if self.cfg.server {
             &self.cfg.fixed_code
         } else {
-            &self.code
+            pin.unwrap_or(&self.code)
         };
         let screen = terminal::Screen::default();
         match Session::start(id, &self.cfg, code, ctx, screen.clone()) {
@@ -1274,7 +1294,8 @@ impl App {
             rect.top() + 51.,
             Stroke::new(1_f32, Color32::from_rgb(45, 60, 80)),
         );
-        let inner = Rect::from_min_max(tl + vec2(19., 66.), rect.max - vec2(19., 15.));
+        let mut inner = Rect::from_min_max(tl + vec2(19., 66.), rect.max - vec2(19., 15.));
+        self.share_bar(ui, &mut inner);
         let toolbar = Rect::from_min_size(rect.right_top() + vec2(-222., 9.), vec2(206., 32.));
         ui.scope_builder(
             UiBuilder::new()
@@ -1581,21 +1602,25 @@ impl eframe::App for App {
                     Config::load()
                 };
                 *self = Self::startup(ctx, loaded);
+                if self.load_error.is_none() {
+                    self.listen(ctx)
+                }
                 ctx.request_repaint();
             }
             return;
         }
         // Persist a unique auto-selection just like an explicit selection,
-        // even when the user intends to connect through the stdio terminal.
+        // even when the user intends to connect through MCP.
         let selecting = self.selected_target().is_empty();
         self.poll(ctx);
+        self.poll_share(ctx);
         if selecting && !self.selected_target().is_empty() {
             self.save_config();
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_rgb(242, 245, 250)))
             .show(ctx, |ui| {
-                if self.settings.is_some() {
+                if self.settings.is_some() || self.blocked() {
                     ui.disable();
                 }
                 let all = ui.max_rect();
@@ -1754,6 +1779,7 @@ impl eframe::App for App {
                 );
             });
         self.parameters(ctx);
+        self.share_windows(ctx);
     }
 }
 

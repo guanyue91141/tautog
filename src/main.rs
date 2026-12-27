@@ -15,8 +15,6 @@ mod radio;
 mod radio;
 #[cfg(feature = "gui")]
 mod stop_pipe;
-#[cfg(feature = "gui")]
-mod terminal_client;
 mod terminal_output;
 mod transport;
 mod wireless;
@@ -67,10 +65,9 @@ fn run() -> io::Result<()> {
     #[cfg(feature = "gui")]
     match args.first().map(String::as_str) {
         Some("--terminal-version") if args.len() == 1 => {
-            println!("tautog-terminal-v1");
+            println!("tautog-desktop-v2");
             return Ok(());
         }
-        Some("--terminal") => return execute(terminal_client::open(&args[1..])?),
         _ => {}
     }
     if args.len() < 7 {

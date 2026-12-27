@@ -22,7 +22,7 @@ if ($SyncOnly) {
 }
 function Test-TautogTerminal([string]$Path) {
     $version = & $Path --terminal-version | Out-String
-    if ($version.Trim() -ne 'tautog-terminal-v1') { throw '终端客户端接口版本错误' }
+    if ($version.Trim() -ne 'tautog-desktop-v2') { throw '终端客户端接口版本错误' }
 }
 function Test-TautogRegistration($Entry) {
     $t = $Entry.transport

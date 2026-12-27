@@ -43,24 +43,6 @@ async def check(live=False, ask_pin=False):
                     assert tool.inputSchema["additionalProperties"] is False
                     args = {"command": "pwd", "timeout_sec": 1} if name == "terminal_run" else {"device": "missing"}
                     await call(name.removeprefix("terminal_"), error="未知参数", **args)
-                # Invalid targets ensure offline tests never open a radio or USB device.
-                cfg = Path(tmp) / "tautog" / "settings.json"
-                cfg.parent.mkdir()
-                settings = dict(wireless=False, board="", server=False, mac="", shell=0,
-                                channel=23, chunk=8, timeout=15, connect=18, font=15,
-                                proxy_enabled=False, allow_proxy=False, proxy_port=1080,
-                                fixed_code="", remembered={})
-                for config, expected in [
-                    ({"wireless": False}, "settings.json"),
-                    (dict(settings, extra=True), "settings.json"),
-                    (list(settings.values()), "settings.json"),
-                    (settings, "蓝牙设备"),
-                    (dict(settings, mac="01:23:45:67:89:AB"), "六位固定码"),
-                    (dict(settings, wireless=True, board="invalid"), "settings.json"),
-                ]:
-                    cfg.write_text(json.dumps(config), encoding="utf-8")
-                    await call("connect", error=expected)
-                    assert not (await call("status"))["connected"]
                 await call("connect", pin="abcdef", error="六位配对码")
                 await call("run", command="true", error="未连接")
             else:
@@ -68,7 +50,7 @@ async def check(live=False, ask_pin=False):
                 await call("connect", **args)
                 try:
                     assert (await call("status"))["connected"]
-                    result = await call("run", command="printf '终端 MCP'; exit 7")
+                    result = await call("run", command="printf '终端 MCP'; (exit 7)")
                     assert result == {"output": "终端 MCP", "exit_code": 7}, result
                 finally:
                     await call("disconnect")

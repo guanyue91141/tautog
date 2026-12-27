@@ -60,7 +60,7 @@ fn linux_root(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
     xdg.filter(|p| p.is_absolute())
         .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(".config")))
 }
-fn config_file() -> Option<PathBuf> {
+pub(super) fn config_file() -> Option<PathBuf> {
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -164,7 +164,13 @@ impl Config {
     pub fn save(&self) -> io::Result<()> {
         let path = config_file().ok_or_else(|| io::Error::other("找不到用户配置目录"))?;
         let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
+        let mut dirs = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.recursive(true).create(dir)?;
         let data = self.encode()?;
         let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
         let mut options = fs::OpenOptions::new();
@@ -306,20 +312,46 @@ impl Session {
         let (msg, rx) = mpsc::sync_channel(128);
         let tx = Input::default();
         let input = child.stdin.take().unwrap();
+        if !cfg.server {
+            tx.1.lock().unwrap().journal().start(
+                if cfg.wireless { "S2" } else { "蓝牙" },
+                if cfg.wireless { &cfg.board } else { &cfg.mac },
+            );
+        }
         let keys = tx.clone();
         thread::spawn(move || keys.forward(input));
         let mut out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
         let send = msg.clone();
         let replies = tx.clone();
+        let client = !cfg.server;
         let wake = ctx.clone();
         thread::spawn(move || {
+            if client {
+                // Fixed-length private worker header precedes every PTY byte.
+                let mut header = [0; 16];
+                if out.read_exact(&mut header).is_err() {
+                    return;
+                }
+                replies
+                    .1
+                    .lock()
+                    .unwrap()
+                    .configure(u128::from_be_bytes(header));
+            }
             let mut buf = [0u8; 8192];
             loop {
                 match out.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Err(err) = screen.feed(&buf[..n], &replies) {
+                        let visible;
+                        let bytes = if client {
+                            visible = replies.1.lock().unwrap().display(&buf[..n]);
+                            &visible[..]
+                        } else {
+                            &buf[..n]
+                        };
+                        if let Err(err) = screen.feed(bytes, &replies) {
                             let _ = send.try_send(Msg::InputError(err));
                         }
                         wake.request_repaint();

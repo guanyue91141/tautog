@@ -127,7 +127,7 @@ pub struct Scan {
     pub diagnostics: Vec<(String, String)>,
 }
 
-const FIRMWARE: &str = env!("CARGO_PKG_VERSION");
+const FIRMWARE: &str = env!("TAUTOG_FIRMWARE");
 
 fn read_diagnostics(dev: &dyn Usb) -> io::Result<[u8; 64]> {
     let mut data = [0; 64];
@@ -161,11 +161,6 @@ fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
         count(56) as i32,
         count(60)
     ))
-}
-
-#[cfg(feature = "gui")]
-pub fn discover_for_session() -> io::Result<Scan> {
-    scan_devices(devices(true, || Ok(()))?, false)
 }
 
 #[cfg(feature = "gui")]
@@ -1128,7 +1123,7 @@ pub mod tests {
         }
         let mut data = [0; 64];
         assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let version = env!("CARGO_PKG_VERSION").as_bytes();
+        let version = b"0.3.3"; // DIAG from the shipping S2 pair, independent of Cargo.
         data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
         data[20] = 3;

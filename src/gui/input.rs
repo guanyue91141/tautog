@@ -41,10 +41,18 @@ struct Pending {
     closed: bool,
 }
 #[derive(Clone, Default)]
-pub struct Input(Arc<(Mutex<Pending>, Condvar)>);
+pub struct Input(
+    Arc<(Mutex<Pending>, Condvar)>,
+    pub(super) Arc<Mutex<super::console::Console>>,
+);
 
 impl Input {
     pub fn keys(&self, bytes: &[u8]) -> Result<(), InputError> {
+        let mut console = self.1.lock().unwrap();
+        if bytes != [3] && console.shared && (console.ready() || console.running_agent()) {
+            console.notice = "共享时请使用下方命令框，Ctrl+C 可中断".into();
+            return Ok(());
+        }
         self.enqueue(
             bytes,
             if bytes == [3] {
@@ -52,7 +60,16 @@ impl Input {
             } else {
                 Kind::Text
             },
-        )
+        )?;
+        if !bytes.is_empty() {
+            let submitted = !bytes.starts_with(b"\x1b[200~")
+                && (bytes.contains(&b'\r') || bytes.contains(&b'\n'));
+            console.interactive(bytes == [3], submitted);
+        }
+        Ok(())
+    }
+    pub(super) fn submit(&self, data: &[u8]) -> Result<(), InputError> {
+        self.enqueue(data, Kind::Text)
     }
     pub fn reply(&self, bytes: &[u8]) -> Result<(), InputError> {
         self.enqueue(bytes, Kind::Reply)
