@@ -84,7 +84,7 @@ pio run -e station -t upload --upload-port COM8
 
 ## 验证顺序
 
-Windows 使用 `python`，Debian 10.10 使用 `sudo python3`。正常时分别显示 AP 或 Station，且 TCP 为 True。两块板接在同一台电脑时，先 `list`，再在子命令前加 `--index 0` 或 `--index 1`。
+Windows 使用 `python`，Debian 10.10 使用 `sudo python3`。正常时分别显示 AP 或 Station，且 TCP 为 True。每台电脑只接一块板。换板时先拔下原板，再插入另一块。
 
 ```powershell
 python tools/bridge.py list
@@ -102,7 +102,7 @@ sudo python3 tools/bridge.py status
 
 ## 读取诊断
 
-停止占用板卡的程序后运行 `python tools/bridge.py diag`。多板时用 `python tools/bridge.py --index 1 diag` 指定板卡。也可以在无线终端空闲时点「刷新」。读取诊断无需申请会话。桌面程序和测试工具在申请会话前核对本机固件版本。版本不同请用同一套配对包重刷两块板。
+停止占用板卡的程序后运行 `python tools/bridge.py diag`。也可以在无线终端空闲时点「刷新」。读取诊断无需申请会话。桌面程序和测试工具在申请会话前核对本机固件版本。版本不同请用同一套配对包重刷两块板。
 
 | 字段 | 本次上电统计与最近一次采样 |
 | --- | --- |

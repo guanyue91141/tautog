@@ -1,5 +1,6 @@
 use super::input::{Input, InputError};
 use eframe::egui::{self, *};
+use std::sync::{Arc, Mutex};
 use vt100::{Color, Parser};
 pub const BG: Color32 = Color32::from_rgb(16, 25, 40);
 const FG: Color32 = Color32::from_rgb(222, 232, 247);
@@ -35,15 +36,17 @@ fn encode(event: &Event, app: bool, bracket: bool) -> Option<Vec<u8>> {
                 s.into_bytes()
             });
         }
-        Event::Copy => return Some(vec![3]),
-        Event::Cut => return Some(vec![24]),
         Event::Key {
             key,
             pressed: true,
             modifiers: m,
             ..
         } => {
+            // AltGr can appear as Ctrl+Alt. Modified letters must not
+            // become plain control bytes when no clipboard action matched.
             if m.ctrl
+                && !m.alt
+                && !m.shift
                 && let [b'A'..=b'Z'] = key.name().as_bytes()
             {
                 return Some(vec![key.name().as_bytes()[0] - 64]);
@@ -72,6 +75,14 @@ fn encode(event: &Event, app: bool, bracket: bool) -> Option<Vec<u8>> {
                 Key::F2 => "\x1bOQ",
                 Key::F3 => "\x1bOR",
                 Key::F4 => "\x1bOS",
+                Key::F5 => "\x1b[15~",
+                Key::F6 => "\x1b[17~",
+                Key::F7 => "\x1b[18~",
+                Key::F8 => "\x1b[19~",
+                Key::F9 => "\x1b[20~",
+                Key::F10 => "\x1b[21~",
+                Key::F11 => "\x1b[23~",
+                Key::F12 => "\x1b[24~",
                 _ => return None,
             }
         }
@@ -100,10 +111,50 @@ impl vt100::Callbacks for Replies {
 pub fn parser() -> Parser<Replies> {
     Parser::new_with_callbacks(24, 80, 3000, Replies(Vec::new()))
 }
+// Each worker owns one screen. Only visible cells cross into the paint
+// pass. The parser and cursor replies continue while the window sleeps.
+#[derive(Clone)]
+pub struct Screen(Arc<Mutex<Parser<Replies>>>);
+impl Default for Screen {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(parser())))
+    }
+}
+impl Screen {
+    pub fn contents(&self) -> String {
+        self.0.lock().unwrap().screen().contents()
+    }
+    pub fn feed(&self, bytes: &[u8], input: &Input) -> Result<(), InputError> {
+        let replies = {
+            let mut vt = self.0.lock().unwrap();
+            vt.process(bytes);
+            std::mem::take(&mut vt.callbacks_mut().0)
+        };
+        input.reply(&replies)
+    }
+}
+
+// Text fields consume Copy/Cut. The terminal consumes the preceding
+// control key if present, ignores Cut, and copies only standalone Copy.
+fn terminal_events(events: &[Event]) -> impl Iterator<Item = &Event> {
+    events.iter().enumerate().filter_map(|(i, event)| {
+        if matches!(event, Event::Cut)
+            || (matches!(event, Event::Copy)
+                && i > 0
+                && matches!(&events[i-1], Event::Key {
+                    key: Key::C, pressed: true, modifiers, ..
+                } if modifiers.ctrl && !modifiers.shift && !modifiers.alt))
+        {
+            return None;
+        }
+        Some(event)
+    })
+}
+
 pub fn draw(
     ui: &mut Ui,
     rect: Rect,
-    vt: &mut Parser<Replies>,
+    vt: &Screen,
     tx: Option<&Input>,
     size: u8,
     focus: bool,
@@ -112,17 +163,37 @@ pub fn draw(
     if (response.clicked() || focus) && tx.is_some() {
         response.request_focus();
     }
-    if response.hovered() {
-        let delta = ui.input(|i| i.raw_scroll_delta.y);
-        if delta != 0.0 {
-            let n = vt
+    let delta = if response.hovered() {
+        ui.input(|i| i.raw_scroll_delta.y)
+    } else {
+        0.
+    };
+    let (rows, cols, cells, cursor_pos, show_cursor, app, bracket) = {
+        let mut parser = vt.0.lock().unwrap();
+        if delta != 0. {
+            let n = parser
                 .screen()
                 .scrollback()
                 .saturating_add_signed((delta / 8.).round() as isize);
-            vt.screen_mut().set_scrollback(n);
+            parser.screen_mut().set_scrollback(n);
         }
-    }
-    let (rows, cols) = vt.screen().size();
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let cells = (0..rows)
+            .flat_map(|r| {
+                (0..cols).filter_map(move |c| screen.cell(r, c).cloned().map(|cell| (r, c, cell)))
+            })
+            .collect::<Vec<_>>();
+        (
+            rows,
+            cols,
+            cells,
+            screen.cursor_position(),
+            !screen.hide_cursor() && screen.scrollback() == 0,
+            screen.application_cursor(),
+            screen.bracketed_paste(),
+        )
+    };
     let font = FontId::monospace(
         (size as f32)
             .min(rect.width() / cols as f32 / 0.61)
@@ -133,41 +204,35 @@ pub fn draw(
         .min(rect.width() / cols as f32);
     let h = (font.size * 1.24).min(rect.height() / rows as f32);
     let painter = ui.painter().with_clip_rect(rect);
-    let screen = vt.screen();
+
     let pos = |r: u16, c: u16| rect.min + vec2(c as f32 * w, r as f32 * h);
-    for r in 0..rows {
-        for col in 0..cols {
-            let Some(cell) = screen.cell(r, col) else {
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let mut fg = color(cell.fgcolor(), FG);
-            let mut bg = color(cell.bgcolor(), BG);
-            if cell.inverse() {
-                std::mem::swap(&mut fg, &mut bg)
-            }
-            let origin = pos(r, col);
-            let area =
-                Rect::from_min_size(origin, vec2(if cell.is_wide() { 2. * w } else { w }, h));
-            if bg != BG {
-                painter.rect_filled(area, 0, bg);
-            }
-            if cell.has_contents() {
-                painter.text(origin, Align2::LEFT_TOP, cell.contents(), font.clone(), fg);
-            }
-            if cell.underline() {
-                painter.hline(area.x_range(), area.bottom() - 1., Stroke::new(1_f32, fg));
-            }
+    for (r, col, cell) in cells {
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut fg = color(cell.fgcolor(), FG);
+        let mut bg = color(cell.bgcolor(), BG);
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg)
+        }
+        let origin = pos(r, col);
+        let area = Rect::from_min_size(origin, vec2(if cell.is_wide() { 2. * w } else { w }, h));
+        if bg != BG {
+            painter.rect_filled(area, 0, bg);
+        }
+        if cell.has_contents() {
+            painter.text(origin, Align2::LEFT_TOP, cell.contents(), font.clone(), fg);
+        }
+        if cell.underline() {
+            painter.hline(area.x_range(), area.bottom() - 1., Stroke::new(1_f32, fg));
         }
     }
     if let Some(tx) = tx
         && response.has_focus()
     {
-        let (r, c) = screen.cursor_position();
+        let (r, c) = cursor_pos;
         let cursor = Rect::from_min_size(pos(r, c.min(cols - 1)), vec2(2., h));
-        if !screen.hide_cursor() && screen.scrollback() == 0 {
+        if show_cursor {
             painter.rect_filled(cursor, 0, Color32::from_rgb(111, 231, 206));
         }
         ui.output_mut(|o| {
@@ -189,12 +254,14 @@ pub fn draw(
         });
         let mut wrote = false;
         let mut failure = None;
-        for event in ui.input(|i| i.events.clone()) {
-            if let Some(data) = encode(
-                &event,
-                screen.application_cursor(),
-                screen.bracketed_paste(),
-            ) {
+        let events = ui.input(|i| i.events.clone());
+        for event in terminal_events(&events) {
+            if matches!(event, Event::Copy) {
+                ui.ctx().copy_text(vt.contents());
+                continue;
+            }
+            let data = encode(event, app, bracket);
+            if let Some(data) = data {
                 // Never submit a trailing Enter after a paste was refused.
                 // Still allow an explicit interrupt in the same input batch.
                 if failure.is_some() && data != [3] {
@@ -207,7 +274,7 @@ pub fn draw(
             }
         }
         if wrote {
-            vt.screen_mut().set_scrollback(0);
+            vt.0.lock().unwrap().screen_mut().set_scrollback(0);
         }
         if let Some(err) = failure {
             return Err(err);
@@ -220,6 +287,23 @@ pub fn draw(
 mod tests {
     use super::*;
     #[test]
+    fn parser_runs_without_paint_or_poll() {
+        let screen = Screen::default();
+        let worker = screen.clone();
+        let input = Input::default();
+        let replies = input.clone();
+        std::thread::spawn(move || {
+            for _ in 0..256 {
+                worker.feed(&[b'x'; 8192], &replies).unwrap();
+            }
+            worker.feed(b"\x1b[2J\x1b[Hdone\x1b[6n", &replies).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(screen.contents(), "done");
+        assert_eq!(input.snapshot(), b"\x1b[1;5R");
+    }
+    #[test]
     fn conpty_cursor_report() {
         let mut p = parser();
         p.process(b"\x1b[6");
@@ -227,8 +311,130 @@ mod tests {
         assert_eq!(p.callbacks().0, b"\x1b[1;1R\x1b[1;6R");
     }
     #[test]
+    fn clipboard_chord_keeps_text_field_selection() {
+        let ctx = Context::default();
+        let mut text = "selected".to_string();
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.text_edit_singleline(&mut text).request_focus();
+                    });
+                },
+            )
+        };
+        let press = |key| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+        };
+        frame(vec![]);
+        frame(vec![press(Key::A)]);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for key in [Key::C, Key::X] {
+            let out = frame(chord(key, ctrl));
+            assert!(
+                out.platform_output
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c,egui::output::OutputCommand::CopyText(v) if v=="selected"))
+            );
+        }
+        assert_eq!(text, "");
+    }
+    fn chord(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        let mut events = Vec::new();
+        if !egui_winit::clipboard_events(&mut events, key, Some(key), modifiers, || {
+            Some("a\r\nb".into())
+        }) {
+            events.push(Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        events
+    }
+    #[test]
+    fn clipboard_actions_are_exact() {
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let both = ctrl | Modifiers::SHIFT;
+        let alt = ctrl | Modifiers::ALT;
+        let none = Modifiers::NONE;
+        let check = |key, press, bytes: &[u8], copies| {
+            for release in [none, ctrl, press] {
+                let mut batch = chord(key, press);
+                batch.push(Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: release,
+                });
+                let actual = terminal_events(&batch)
+                    .filter_map(|e| encode(e, false, false))
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, bytes, "{key:?} {press:?}");
+                assert_eq!(
+                    terminal_events(&batch)
+                        .filter(|e| matches!(e, Event::Copy))
+                        .count(),
+                    copies
+                );
+            }
+        };
+        check(Key::C, ctrl, &[3], 0);
+        check(Key::X, ctrl, &[24], 0);
+        check(Key::C, both, &[], 1);
+        check(Key::X, both, &[], 0);
+        check(Key::Copy, none, &[], 1);
+        check(Key::Cut, none, &[], 0);
+        check(Key::V, ctrl, b"a\rb", 0);
+        check(Key::V, both, b"a\rb", 0);
+        for key in [Key::C, Key::X, Key::V] {
+            check(key, alt, &[], 0);
+            check(key, alt | Modifiers::SHIFT, &[], 0);
+        }
+        if cfg!(windows) {
+            check(Key::Insert, ctrl, &[], 1);
+            check(Key::Insert, Modifiers::SHIFT, b"a\rb", 0);
+            check(Key::Delete, Modifiers::SHIFT, &[], 0);
+        }
+    }
+    #[test]
     fn control_and_ime() {
-        assert_eq!(encode(&Event::Copy, false, false), Some(vec![3]));
+        let none = Modifiers::NONE;
+        for (key, num) in [
+            (Key::F5, 15),
+            (Key::F6, 17),
+            (Key::F7, 18),
+            (Key::F8, 19),
+            (Key::F9, 20),
+            (Key::F10, 21),
+            (Key::F11, 23),
+            (Key::F12, 24),
+        ] {
+            let press = Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            };
+            assert_eq!(
+                encode(&press, false, false).unwrap(),
+                format!("\x1b[{num}~").as_bytes()
+            );
+        }
         assert_eq!(
             encode(&Event::Ime(ImeEvent::Commit("蓝".into())), false, false).unwrap(),
             "蓝".as_bytes()

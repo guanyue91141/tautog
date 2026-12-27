@@ -86,9 +86,39 @@ impl Board {
     }
 }
 
-fn devices() -> io::Result<impl Iterator<Item = io::Result<(Board, os::Device)>>> {
-    Ok(os::paths()?.into_iter().map(|path| {
-        let dev = os::Device::open(&path)?;
+// Only opening the OS handle is repeatable. A background scan holds it
+// for STATUS + DIAG. Never replay a control transfer or change targets.
+fn open_for_session<T>(
+    mut open: impl FnMut() -> io::Result<T>,
+    check: impl Fn() -> io::Result<()>,
+    budget: Duration,
+) -> io::Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        check()?;
+        match open() {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy && start.elapsed() < budget => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn devices(
+    connecting: bool,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<impl Iterator<Item = io::Result<(Board, os::Device)>>> {
+    Ok(os::paths()?.into_iter().map(move |path| {
+        let dev = if connecting {
+            open_for_session(
+                || os::Device::open(&path),
+                &check,
+                Duration::from_millis(2 * crate::lifecycle::CONTROL_MS as u64 + 250),
+            )?
+        } else {
+            os::Device::open(&path)?
+        };
         Ok((Board::status(&dev)?, dev))
     }))
 }
@@ -137,8 +167,13 @@ fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
 }
 
 #[cfg(feature = "gui")]
+pub fn discover_for_session() -> io::Result<Scan> {
+    scan_devices(devices(true, || Ok(()))?, false)
+}
+
+#[cfg(feature = "gui")]
 pub fn scan(manual: bool) -> io::Result<Scan> {
-    scan_devices(devices()?, manual)
+    scan_devices(devices(false, || Ok(()))?, manual)
 }
 
 #[cfg(feature = "gui")]
@@ -312,13 +347,13 @@ impl Link {
             "未找到选中的无线板卡，请检查 USB 连接",
         );
         check()?;
-        let mut candidates = devices()?;
+        let mut candidates = devices(true, &check)?;
         loop {
             check()?;
             let Some(item) = candidates.next() else { break };
             match item {
                 Ok((board, dev)) if board.serial == target => {
-                    return Self::claim(Box::new(dev), board, secs, server, check);
+                    return Self::claim(Box::new(dev), board, secs, server, &check);
                 }
                 Ok(_) => {}
                 // Enumeration errors have no verified serial. Do not turn
@@ -1089,5 +1124,58 @@ pub mod tests {
         assert!(valid_serial("001122AABBFF"));
         assert!(!valid_serial("001122AABB"));
         assert!(!valid_serial("001122AABBFG"));
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    #[test]
+    fn handle_contention_only_before_session() {
+        let mut attempts = 0;
+        let mut open = || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::ErrorKind::ResourceBusy.into())
+            } else {
+                Ok(123)
+            }
+        };
+        assert_eq!(
+            open_for_session(&mut open, || Ok(()), Duration::from_secs(1)).unwrap(),
+            123
+        );
+        assert_eq!(attempts, 2);
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::ResourceBusy] {
+            let mut calls = 0;
+            let result: io::Result<()> = open_for_session(
+                || {
+                    calls += 1;
+                    Err(kind.into())
+                },
+                || Ok(()),
+                if kind == io::ErrorKind::ResourceBusy {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, 1);
+        }
+        let checks = std::cell::Cell::new(0);
+        let res: io::Result<()> = open_for_session(
+            || Err(io::ErrorKind::ResourceBusy.into()),
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+            },
+            Duration::from_secs(1),
+        );
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 }

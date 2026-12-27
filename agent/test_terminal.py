@@ -51,6 +51,72 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(adapter, "terminal", adapter.Terminal()))
         self.addAsyncCleanup(adapter.terminal.close)
 
+    async def test_disconnect_preempts_running_and_queued_requests(self):
+        await adapter.terminal_connect()
+        worker = adapter.terminal.worker
+        started = asyncio.Event()
+        send = adapter.terminal.send
+
+        async def observed(data):
+            await send(data)
+            started.set()
+
+        with patch.object(adapter.terminal, "send", observed):
+            active = asyncio.create_task(adapter.terminal_run("sleep 10", 30))
+            await asyncio.wait_for(started.wait(), 2)
+            queued = asyncio.create_task(adapter.terminal_run("printf old"))
+            await asyncio.sleep(0)
+            await asyncio.wait_for(adapter.terminal_disconnect(), 6)
+            for task in (active, queued):
+                with self.assertRaisesRegex(ConnectionError, "取消"):
+                    await task
+        self.assertIsNotNone(worker.returncode)
+        await adapter.terminal_connect()
+        self.assertEqual((await adapter.terminal_run("printf new"))["output"], "new")
+
+    async def test_timeout_invalidates_old_worker_queue(self):
+        await adapter.terminal_connect()
+        started = asyncio.Event()
+        send = adapter.terminal.send
+
+        async def observed(data):
+            await send(data)
+            started.set()
+
+        with patch.object(adapter.terminal, "send", observed):
+            active = asyncio.create_task(adapter.terminal_run("sleep 3", 1))
+            await asyncio.wait_for(started.wait(), 2)
+            reconnect = asyncio.create_task(adapter.terminal_connect())
+            queued = asyncio.create_task(adapter.terminal_run("printf old_command"))
+            with self.assertRaisesRegex(ConnectionError, "超时"):
+                await active
+            for task in (reconnect, queued):
+                with self.assertRaisesRegex(ConnectionError, "取消"):
+                    await task
+        self.assertEqual(self.calls, [("--terminal",)])
+        await adapter.terminal_connect()
+        self.assertEqual((await adapter.terminal_run("printf new"))["output"], "new")
+
+    async def test_disconnect_during_process_creation(self):
+        started = asyncio.Event()
+        created = []
+        original = asyncio.create_subprocess_exec
+
+        async def delayed(*args, **kwargs):
+            worker = await original(*args, **kwargs)
+            created.append(worker)
+            started.set()
+            await asyncio.sleep(.1)
+            return worker
+
+        with patch("asyncio.create_subprocess_exec", delayed):
+            connecting = asyncio.create_task(adapter.terminal_connect())
+            await asyncio.wait_for(started.wait(), 20)
+            await adapter.terminal_disconnect()
+            with self.assertRaisesRegex(ConnectionError, "取消"):
+                await connecting
+        self.assertIsNotNone(created[0].returncode)
+
     async def test_terminal_roundtrip(self):
         for pin in ("", "001234"):
             self.assertTrue((await adapter.terminal_connect(pin))["connected"])

@@ -43,7 +43,35 @@ class Terminal:
     def __init__(self):
         self.worker = None
         self.lock = asyncio.Lock()
+        self.generation = 0
+        self.operation = None
         self.stderr_task = None
+
+    @asynccontextmanager
+    async def transaction(self):
+        # Linearize data operations, but let disconnect invalidate the entire
+        # queue synchronously. Never dispatch old work on a reopened client.
+        ticket = self.generation
+        owner = self.worker
+        async with self.lock:
+            if ticket != self.generation or owner is not self.worker:
+                raise ConnectionError("终端请求已取消")
+            self.operation = asyncio.current_task()
+            try:
+                yield
+            except asyncio.CancelledError as exc:
+                if ticket != self.generation:
+                    raise ConnectionError("终端请求已取消") from exc
+                raise
+            finally:
+                self.operation = None
+
+    async def disconnect(self):
+        self.generation += 1
+        if self.operation is not None:
+            self.operation.cancel()
+        async with self.lock:
+            await self.close()
 
     def connected(self):
         return self.worker is not None and self.worker.returncode is None
@@ -104,12 +132,24 @@ class Terminal:
         if pin and not re.fullmatch(r"[0-9]{6}", pin):
             raise ValueError("需要六位配对码，保留前导零")
         await self.close()
-        self.worker = await asyncio.create_subprocess_exec(
-            str(CLIENT), "--terminal", *(["--pin-stdin"] if pin else []),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW, limit=MAX_OUTPUT,
-        )
+        # Process creation may already have acquired OS resources when
+        # cancellation arrives. Take ownership before delivering cancellation.
         try:
+            with anyio.CancelScope(shield=True):
+                spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                    str(CLIENT), "--terminal", *(["--pin-stdin"] if pin else []),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    creationflags=subprocess.CREATE_NO_WINDOW, limit=MAX_OUTPUT,
+                ))
+                cancelled = None
+                while not spawn.done():
+                    try:
+                        await asyncio.shield(spawn)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                self.worker = spawn.result()
+                if cancelled is not None:
+                    raise cancelled
             try:
                 async with asyncio.timeout(CONNECT_WATCHDOG):
                     if pin:
@@ -200,7 +240,7 @@ async def lifespan(_):
     try:
         yield {}
     finally:
-        await terminal.close()
+        await terminal.disconnect()
 
 
 class TerminalServer(FastMCP):
@@ -236,7 +276,7 @@ async def terminal_status() -> dict:
 @app.tool()
 async def terminal_connect(pin: str = "") -> dict:
     """按上位机已保存的设备设置连接远端 Bash。通常无需参数。仅未记住固定码时传入六位 pin，保留前导零。"""
-    async with terminal.lock:
+    async with terminal.transaction():
         try:
             await terminal.connect(pin)
         except asyncio.LimitOverrunError as e:
@@ -251,7 +291,7 @@ async def terminal_run(
     command: str, timeout: Annotated[int, Field(strict=True, ge=1, le=45)] = 20,
 ) -> dict:
     """在远端终端以当前账户运行单行非交互 Bash 命令。每次独立，返回合并输出和退出码。超时或输出超过 64 KiB 时断开。"""
-    async with terminal.lock:
+    async with terminal.transaction():
         try:
             return await terminal.execute(command, timeout)
         except TimeoutError as e:
@@ -264,10 +304,9 @@ async def terminal_run(
 
 @app.tool()
 async def terminal_disconnect() -> dict:
-    """关闭当前终端会话。下次连接时重新读取上位机的设置。"""
-    async with terminal.lock:
-        await terminal.close()
-        return {"connected": False}
+    """取消正在执行及排队的终端请求，关闭当前会话。下次连接时重新读取上位机的设置。"""
+    await terminal.disconnect()
+    return {"connected": False}
 
 
 if __name__ == "__main__":

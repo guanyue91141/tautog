@@ -15,6 +15,10 @@ cargo build --release --locked
 
 Cargo 包名为 `bt-ssh`。Windows 产物为 `target/release/bt-ssh.exe`，Linux 产物为 `target/release/bt-ssh`。直接运行即可打开图形界面。自定义了 `CARGO_TARGET_DIR` 时，产物位于该目录的 `release` 子目录。
 
+### 键盘输入依赖
+
+Cargo 从 `vendor/egui-winit` 构建 0.31.1，来源为 crates.io 同版本（上游提交 `1669e52a7ccfc3489c1b0999b9ed48894a0b3887`），保留 [MIT 许可](vendor/egui-winit/LICENSE-MIT)。该副本的 clipboard_events 统一处理剪贴板快捷键，仅为普通 Ctrl+C、Ctrl+X 同时保留原始按下事件。升级时需验证事件顺序、终端控制字节和普通文本框复制、剪切。
+
 ### Windows 与 Linux 双端发布
 
 在 Windows 安装 PowerShell 7.3 及以上版本、WSL Ubuntu，并分别为 Windows 和 Ubuntu 安装 Rust。在仓库根目录执行以下命令。

@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 default = ["gui"]
 gui = [
-    "dep:eframe", "dep:vt100", "dep:raw-window-handle", "dep:rustix",
+    "dep:eframe", "dep:egui-winit", "dep:vt100", "dep:raw-window-handle", "dep:rustix",
     "windows-sys/Win32_UI_WindowsAndMessaging",
 ]
 
@@ -17,6 +17,7 @@ snow = "0.9"
 rand = "0.8"
 zeroize = "1"
 eframe = { version = "0.31.1", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui-winit = { version = "0.31.1", optional = true, default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 vt100 = { version = "0.16", optional = true }
@@ -35,3 +36,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_Usb", "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Threading",
 ] }
+
+[patch.crates-io]
+# Preserve the key-down modifiers for terminal clipboard shortcuts.
+egui-winit = { path = "vendor/egui-winit" }

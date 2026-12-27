@@ -213,7 +213,7 @@ impl Config {
 }
 
 pub enum Msg {
-    Data(Vec<u8>),
+    InputError(super::input::InputError),
     Log(String),
     Stats(SessionStats),
     State(Event),
@@ -260,7 +260,13 @@ impl Session {
         )
     }
 
-    pub fn start(id: u64, cfg: &Config, pin: &str, ctx: &egui::Context) -> io::Result<Self> {
+    pub fn start(
+        id: u64,
+        cfg: &Config,
+        pin: &str,
+        ctx: &egui::Context,
+        screen: super::terminal::Screen,
+    ) -> io::Result<Self> {
         if !cfg.wireless && !valid_code(pin) {
             return Err(io::Error::other("请输入 6 位数字配对码"));
         }
@@ -282,14 +288,25 @@ impl Session {
         let mut out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
         let send = msg.clone();
+        let replies = tx.clone();
         let wake = ctx.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 || send.send(Msg::Data(buf[..n].to_vec())).is_err() {
-                    break;
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(err) = screen.feed(&buf[..n], &replies) {
+                            let _ = send.try_send(Msg::InputError(err));
+                        }
+                        wake.request_repaint();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = send.try_send(Msg::Log(format!("终端输出读取失败 {e}")));
+                        break;
+                    }
                 }
-                wake.request_repaint();
             }
         });
         let wake = ctx.clone();
@@ -313,7 +330,11 @@ impl Session {
                 } else {
                     Msg::Log(trimmed.to_owned())
                 };
-                if msg.send(item).is_err() {
+                // Reserve reliable delivery for lifecycle events. Telemetry
+                // and logs must never stop the worker when painting pauses.
+                if !matches!(item, Msg::State(_)) {
+                    let _ = msg.try_send(item);
+                } else if msg.send(item).is_err() {
                     break;
                 }
                 wake.request_repaint();

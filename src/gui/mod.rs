@@ -33,15 +33,22 @@ fn device_option(ui: &mut Ui, selected: &mut String, id: &str, text: String) -> 
         .inner
 }
 
-fn code_input(ui: &mut Ui, code: &mut String, hint: &str) {
+fn accept_code_edit(code: &mut String, draft: String) -> bool {
+    if draft.len() > 6 || !draft.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    *code = draft;
+    true
+}
+fn code_input(ui: &mut Ui, code: &mut String, hint: &str) -> bool {
+    let mut draft = code.clone();
     ui.add(
-        TextEdit::singleline(code)
+        TextEdit::singleline(&mut draft)
             .hint_text(hint)
             .desired_width(f32::INFINITY)
             .margin(vec2(9., 8.)),
     );
-    code.retain(|c| c.is_ascii_digit());
-    code.truncate(6);
+    accept_code_edit(code, draft)
 }
 fn label(ui: &mut Ui, s: impl Into<String>) {
     ui.label(RichText::new(s).size(13.).color(SUB));
@@ -181,7 +188,7 @@ struct App {
     next_scan: Instant,
     awake: device::Awake,
     job: Option<Session>,
-    vt: vt100::Parser<terminal::Replies>,
+    vt: terminal::Screen,
     settings: Option<Config>,
     focus: bool,
     started: Instant,
@@ -229,7 +236,7 @@ impl App {
             next_scan: Instant::now(),
             awake: Default::default(),
             job: None,
-            vt: terminal::parser(),
+            vt: Default::default(),
             settings: None,
             focus: false,
             started: Instant::now(),
@@ -278,7 +285,7 @@ impl App {
         self.supervisor.stop();
         self.info = Default::default();
         self.boards.clear();
-        self.vt = terminal::parser();
+        self.vt = Default::default();
         self.restore_code();
         ctx.send_viewport_cmd(ViewportCommand::Title(
             if self.cfg.wireless {
@@ -591,17 +598,9 @@ impl App {
             let (server, id) = (job.server, job.id);
             for msg in job.poll() {
                 match msg {
-                    Msg::Data(b) => {
-                        self.vt.process(&b);
-                        let replies = &mut self.vt.callbacks_mut().0;
-                        if !replies.is_empty() {
-                            let response = std::mem::take(replies);
-                            if id == self.supervisor.id
-                                && let Some(job) = &self.job
-                                && let Err(err) = job.tx.reply(&response)
-                            {
-                                self.input_error(err);
-                            }
+                    Msg::InputError(err) => {
+                        if self.supervisor.id == id {
+                            self.input_error(err)
                         }
                     }
                     Msg::Stats(st) => self.stats = st,
@@ -694,9 +693,10 @@ impl App {
         } else {
             &self.code
         };
-        match Session::start(id, &self.cfg, code, ctx) {
+        let screen = terminal::Screen::default();
+        match Session::start(id, &self.cfg, code, ctx, screen.clone()) {
             Ok(s) => {
-                self.vt = terminal::parser();
+                self.vt = screen;
                 self.focus = !s.server;
                 self.job = Some(s);
                 self.active = false;
@@ -893,7 +893,9 @@ impl App {
                 }
                 label(ui, "固定配对码 · 断开后自动继续监听");
                 let previous = self.cfg.fixed_code.clone();
-                code_input(ui, &mut self.cfg.fixed_code, "设置 6 位数字配对码");
+                if !code_input(ui, &mut self.cfg.fixed_code, "设置 6 位数字配对码") {
+                    self.note("配对码须为 6 位数字，已拒绝本次输入", true);
+                }
                 if previous != self.cfg.fixed_code
                     && (previous.len() == 6 || self.cfg.fixed_code.len() == 6)
                 {
@@ -908,7 +910,9 @@ impl App {
                         self.save_config();
                     }
                 });
-                code_input(ui, &mut self.code, "输入服务端显示的 6 位数字");
+                if !code_input(ui, &mut self.code, "输入服务端显示的 6 位数字") {
+                    self.note("配对码须为 6 位数字，已拒绝本次输入", true);
+                }
             }
         });
         ui.add_space(4.);
@@ -1232,7 +1236,7 @@ impl App {
                     ctx.copy_text(if self.cfg.server {
                         self.log.iter().cloned().collect::<Vec<_>>().join("\n")
                     } else {
-                        self.vt.screen().contents()
+                        self.vt.contents()
                     });
                     self.focus = true;
                 }
@@ -1256,12 +1260,12 @@ impl App {
                     }
                 });
             });
-        } else if self.active || !self.vt.screen().contents().is_empty() {
+        } else if self.active || !self.vt.contents().is_empty() {
             let tx = self.job.as_ref().filter(|_| self.active).map(|s| &s.tx);
             if let Err(err) = terminal::draw(
                 ui,
                 inner,
-                &mut self.vt,
+                &self.vt,
                 tx,
                 self.cfg.font,
                 tx.is_some() && std::mem::take(&mut self.focus),
@@ -1705,6 +1709,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_pin_edits_never_change_the_selected_code() {
+        let mut code = "001234".to_owned();
+        for bad in ["1234567", "123x456", "１２３４５６", "012345\n"] {
+            assert!(!accept_code_edit(&mut code, bad.into()));
+            assert_eq!(code, "001234");
+        }
+        for valid in ["", "01", "012345"] {
+            assert!(accept_code_edit(&mut code, valid.into()));
+            assert_eq!(code, valid);
+        }
+    }
+    #[test]
     fn adapter_action_blocks_mode_change_until_completion() {
         let mut app = App::from_config(Config::default());
         let ctx = Context::default();
@@ -1801,7 +1817,9 @@ mod tests {
         let (session, events) = Session::finished_worker(id, false);
         app.job = Some(session);
         app.focus = true;
-        events.send(Msg::Data(b"prompt".to_vec())).unwrap();
+        app.vt
+            .feed(b"prompt", &app.job.as_ref().unwrap().tx)
+            .unwrap();
         app.poll(&ctx);
         console_frame(&mut app, &ctx, vec![]);
         assert!(app.focus);
@@ -1883,7 +1901,9 @@ mod tests {
         let _events = inject(&mut app, true);
         let ctx = Context::default();
         app.poll(&ctx);
-        app.vt.process(b"prompt");
+        app.vt
+            .feed(b"prompt", &app.job.as_ref().unwrap().tx)
+            .unwrap();
         app.focus = true;
         console_frame(&mut app, &ctx, vec![]);
         console_frame(&mut app, &ctx, vec![Event::Text("x".into())]);
@@ -1897,13 +1917,13 @@ mod tests {
     #[test]
     fn cursor_and_toolbar_interrupt_survive_input_pressure() {
         let mut app = fake_client();
-        let events = inject(&mut app, true);
+        let _events = inject(&mut app, true);
         let ctx = Context::default();
         let input = app.job.as_ref().unwrap().tx.clone();
         for _ in 0..128 {
             input.keys(&[b'x'; 1024]).unwrap();
         }
-        events.send(Msg::Data(b"\x1b[6n".to_vec())).unwrap();
+        app.vt.feed(b"\x1b[6n", &input).unwrap();
         app.poll(&ctx);
         assert!(input.snapshot().ends_with(b"\x1b[1;1R"));
         let pos = pos2(934., 35.);

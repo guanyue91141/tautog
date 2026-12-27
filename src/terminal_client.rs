@@ -18,7 +18,7 @@ pub fn open(args: &[String]) -> io::Result<SessionRuntime> {
         _ => return Err(io::Error::other("终端参数无效")),
     };
     client(Config::load()?, supplied, || {
-        let scan = wireless::scan(false)?;
+        let scan = wireless::discover_for_session()?;
         match scan.boards.as_slice() {
             [b] if scan.partial_error.is_none() => Ok(b.serial.clone()),
             [] => Err(io::Error::other("请接入本机无线板卡")),

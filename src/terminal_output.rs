@@ -5,7 +5,7 @@ use crate::proxy::MuxSender;
 use std::{
     fs::File,
     io::{self, Write},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -31,12 +31,16 @@ pub fn stdout() -> io::Result<File> {
 pub struct Display {
     sender: MuxSender,
     write: mpsc::Sender<Vec<u8>>,
+    progress: Arc<Mutex<Instant>>,
     done: mpsc::Receiver<io::Result<usize>>,
 }
 impl Display {
     pub fn start(mut writer: impl Write + Send + 'static, sender: MuxSender) -> Self {
         let (write, rx) = mpsc::channel::<Vec<u8>>();
         let (tx, done) = mpsc::channel();
+        // Progress is per syscall. Credit is batched and only follows a flush.
+        let progress = Arc::new(Mutex::new(Instant::now()));
+        let written = progress.clone();
         thread::spawn(move || {
             while let Ok(data) = rx.recv() {
                 let result = (|| {
@@ -47,6 +51,7 @@ impl Display {
                         match writer.write(&left[..left.len().min(1024)]) {
                             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                             Ok(n) => {
+                                *written.lock().unwrap() = Instant::now();
                                 pending += n;
                                 left = &left[n..];
                             }
@@ -54,7 +59,7 @@ impl Display {
                             Err(e) => return Err(e),
                         }
                         // Fast path: one completion per frame. A slow sink
-                        // reports partial flushes so both deadlines see progress.
+                        // reports partial flushes to return credit before frame completion.
                         if !left.is_empty() && last.elapsed() >= Duration::from_millis(200) {
                             writer.flush()?;
                             tx.send(Ok(pending))
@@ -75,6 +80,7 @@ impl Display {
             sender,
             write,
             done,
+            progress,
         }
     }
 }
@@ -83,11 +89,12 @@ impl Write for Display {
         if bytes.is_empty() {
             return Ok(0);
         }
+        *self.progress.lock().unwrap() = Instant::now();
         let mut remaining = bytes.len();
         self.write
             .send(bytes.to_vec())
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        let mut progress = Instant::now();
+
         loop {
             match self.done.recv_timeout(Duration::from_millis(20)) {
                 Ok(Err(err)) => return Err(err),
@@ -95,7 +102,7 @@ impl Write for Display {
                     if self.sender.finishing() {
                         return Ok(bytes.len());
                     }
-                    progress = Instant::now();
+
                     if !self.sender.consumed(count) && !self.sender.finishing() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -115,7 +122,7 @@ impl Write for Display {
                     // reading the encrypted stream to receive the peer ACK.
                     return Ok(bytes.len());
                 }
-                Err(_) if progress.elapsed() >= Duration::from_secs(2) => {
+                Err(_) if self.progress.lock().unwrap().elapsed() >= Duration::from_secs(2) => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "终端输出阻塞"));
                 }
                 Err(_) => {}
@@ -124,5 +131,27 @@ impl Write for Display {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn progress_before_first_credit_prevents_false_timeout() {
+        struct Sink(bool);
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(if self.0 { 1900 } else { 160 }));
+                self.0 = true;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        Display::start(Sink(false), MuxSender::new())
+            .write_all(&[1; 2048])
+            .unwrap();
     }
 }
