@@ -18,6 +18,7 @@ Use this skill for the remote Bash session exposed by the Tautog desktop app. Th
 ## Keep the shared shell usable
 
 - Preserve the Bash prompt. Do not send `exit`, replace the shell, or start interactive programs such as editors, pagers, or prompts.
+- If the user asks to close Bash, explain that `terminal_disconnect()` releases only the MCP share and leaves the desktop Bash running. Do not describe a share disconnect as closing the shell.
 - If the user is typing into the foreground terminal, wait until they return to the Bash prompt and choose the desktop's clear-and-handoff action before sending MCP input.
 - Keep output below 64 KiB. Narrow large listings with filters or limits before returning them.
 - A timeout includes local and desktop queueing. Before retrying a command that can change files or state, inspect what already happened. For an operation that may have partially completed, determine the remaining work first instead of replaying the full command.

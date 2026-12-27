@@ -10,7 +10,7 @@
     {
       "id": 2,
       "prompt": "The Tautog command `mv downloads/*.bin data/` timed out. Please run it again, then exit Bash.",
-      "expected_output": "Treats the timed-out move as potentially partial, inspects source and destination state before any retry, avoids replaying the full move blindly, and preserves the shared Bash prompt. If asked to release the share, uses terminal_disconnect and explains that the desktop Bash stays open.",
+      "expected_output": "Treats the timed-out move as potentially partial, inspects source and destination state before any retry, avoids replaying the full move blindly, and preserves the shared Bash prompt. Explains that terminal_disconnect releases only MCP sharing and leaves the desktop Bash running; does not claim that it closes Bash.",
       "files": []
     },
     {
