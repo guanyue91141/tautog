@@ -19,6 +19,8 @@ A 板烧录 `ap`，B 板烧录 `station`。各用 USB 接入一台电脑，A 板
 
 **USB 识别**　下载模式会出现临时串口。运行时使用单个 07/00/00 接口，Windows 绑定 WinUSB。当前工程的 USB 描述符使用 `03F0:52B1`、厂商字符串 `HP` 和产品名 `Printer`。设备实际用途为无线数据桥，与 HP 无关联。请根据插拔变化和序列号确认设备。部署自有硬件时请使用有权使用的 USB 标识，同步调整固件、桌面程序、工具和权限规则。
 
+Windows 硬件 ID 应含 `REV_0201`。运行 `python tools/bridge.py list` 可查看 WinUSB 接口。单板运行 `python tools/bridge.py diag` 应显示角色、序列号和固件版本，尚未连接另一块板时 `TCP: False` 属于正常状态。
+
 ## 生成独立凭据
 
 > [!WARNING]

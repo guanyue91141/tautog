@@ -12,7 +12,7 @@ typedef __CHAR16_TYPE__ char16_t;
 static const tusb_desc_device_t dev = {
     .bLength = sizeof(tusb_desc_device_t), .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0210, .bMaxPacketSize0 = 64,
-    .idVendor = 0x03f0, .idProduct = 0x52b1, .bcdDevice = 0x0200,
+    .idVendor = 0x03f0, .idProduct = 0x52b1, .bcdDevice = 0x0201,
     .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3, .bNumConfigurations = 1
 };
 static const uint8_t config[] = {
@@ -27,24 +27,24 @@ static const char *strings[] = {
     (const char[]){9, 4}, "HP", "Printer", serial, "Printer"
 };
 
-enum { MS_CODE = 0x20 };
+// One non-composite device. WINUSB and the interface GUID belong directly
+// to the device set, without configuration or function subset headers.
+enum { MS_CODE = 0x20, MS_SET_LEN = 10 + 20 + 132 };
 static const struct __attribute__((packed)) {
-    uint8_t header[54];
+    uint8_t header[10 + 20 + 8];
     char16_t property[21];
     uint16_t data_size;
     char16_t guid[40];
 } msos = {
     .header = {
-        10,0,0,0, 0,0,3,6, 178,0,
-        8,0,1,0, 0,0,170,0,
-        8,0,2,0, 0,0,162,0,
+        10,0,0,0, 0,0,3,6, MS_SET_LEN,0,
         20,0,3,0,'W','I','N','U','S','B',0,0, 0,0,0,0,0,0,0,0,
         132,0,4,0,7,0,42,0
     },
     .property = u"DeviceInterfaceGUIDs", .data_size = 80,
     .guid = u"{612216BE-AD68-4A84-9A12-7BA0846BC367}\0"
 };
-_Static_assert(sizeof(msos) == 178, "MS OS length");
+_Static_assert(sizeof(msos) == MS_SET_LEN, "MS OS length");
 static const uint8_t bos[] = {
     TUD_BOS_DESCRIPTOR(TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN, 1),
     TUD_BOS_MS_OS_20_DESCRIPTOR(sizeof(msos), MS_CODE)

@@ -11,6 +11,23 @@ DIST = ROOT / "dist"
 ROLES = ("ap", "station")
 
 
+def validate_usb(app):
+    # One interface, so both features must belong to the device itself.
+    name = "DeviceInterfaceGUIDs\0".encode("utf-16-le")
+    value = ("{" + str(GUID).upper() + "}\0\0").encode("utf-16-le")
+    compat = struct.pack("<HH8s8s", 20, 3, b"WINUSB", b"")
+    prop = (struct.pack("<HHHH", 10 + len(name) + len(value), 4, 7, len(name))
+            + name + struct.pack("<H", len(value)) + value)
+    total = 10 + len(compat) + len(prop)
+    ms = struct.pack("<HHIH", 10, 0, 0x06030000, total) + compat + prop
+    bos = (bytes.fromhex("050f2100011c100500df60ddd88945c74c9cd2659d9e648a9f")
+           + struct.pack("<IHBB", 0x06030000, total, 0x20, 0))
+    if len(ms) != 162 or ms not in app or bos not in app:
+        raise ValueError("Invalid device-level WinUSB descriptor set or BOS")
+    if bytes.fromhex("1201100200000040f003b152010201020301") not in app:
+        raise ValueError("Invalid USB device descriptor or bcdDevice")
+
+
 def validate(role, secrets):
     directory = ROOT / ".pio" / "build" / role
     config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
@@ -46,8 +63,7 @@ def validate(role, secrets):
     assert len(app) < 0x300000
     assert app[48:80].rstrip(b"\0") == FIRMWARE
     assert all(s in app for s in secrets)
-    assert bytes.fromhex("1201100200000040f003b152000201020301") in app
-    assert bytes.fromhex("050f2100011c100500") in app
+    validate_usb(app)
     assert bytes.fromhex(
         "0902200001010080fa"
         "090400000207000004"
@@ -58,12 +74,6 @@ def validate(role, secrets):
     assert b"S2 Lab" not in app and b"S2Lab" not in app
     assert b"S2 Data Bridge" not in app and b"S2 Wireless Receiver" not in app
     assert b"S2 Mouse" not in app and bytes.fromhex("07058203100001") not in app
-    start = app.index(b"WINUSB") - 30
-    ms = app[start:start + 178]
-    assert ms[:26] == bytes.fromhex("0a00000000000306b200080001000000aa00080002000000a200")
-    assert ms[54:96].decode("utf-16-le") == "DeviceInterfaceGUIDs\0"
-    assert ms[96:98] == b"P\0"
-    assert ms[98:].decode("utf-16-le").lower() == "{" + str(GUID) + "}\0\0"
     return parts
 
 
