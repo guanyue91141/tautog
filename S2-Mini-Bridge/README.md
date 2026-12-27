@@ -1,4 +1,4 @@
-# ESP32-S2-Mini 双向无线桥 · 固件 0.3.5
+# ESP32-S2-Mini 双向无线桥 · 固件 0.3.6
 
 [返回 Tautog](../README.md) · [桌面程序使用说明](../交付/使用说明.md) · [硬件与链路排查](../交付/硬件与链路排查.md)
 
@@ -6,14 +6,14 @@
 
 | 物品 | 数量 | 要求 |
 | --- | ---: | --- |
-| ESP32-S2-Mini 开发板 | 2 | [LOLIN S2 Mini](https://www.wemos.cc/en/latest/s2/s2_mini.html) 板型，4 MB Flash，USB 接口直连芯片原生 USB |
+| ESP32-S2-Mini 开发板 | 2 | [LOLIN S2 Mini](https://www.wemos.cc/en/latest/s2/s2_mini.html) 板型，2 MB 扩展 RAM、4 MB ROM，USB 接口直连芯片原生 USB |
 | USB-C 数据线 | 2 | 支持数据传输，分别接入两台电脑，不能只充电 |
 
 <p align="center">
   <img src="../docs/images/esp32-s2-mini.jpg" width="460" alt="ESP32-S2-Mini 的 USB-C 接口、RST 键、0 键和板载天线">
 </p>
 
-图示为带 PSRAM 的 ESP32-S2-Mini。USB-C 接口上方是 **RST** 复位键，下方是 **0** 下载键，板右侧是天线。图示板面约 34 × 25 mm。固件无需 PSRAM，无需焊接排针。开发板图片保留原水印，权利归原作者。
+图示为带 PSRAM 的 ESP32-S2-Mini。USB-C 接口上方是 **RST** 复位键，下方是 **0** 下载键，板右侧是天线。图示板面约 34 × 25 mm。固件要求 2 MB 扩展 RAM，无需焊接排针。开发板图片保留原水印，权利归原作者。
 
 A 板烧录 `ap`，B 板烧录 `station`。各用 USB 接入一台电脑，A 板建立 WPA2 热点，B 板加入，板间使用 TCP 37211。电脑无需加入热点，AP 和 Station 均可接在运维端或被维护端。
 
@@ -26,9 +26,20 @@ Windows 硬件 ID 应含 `REV_0201`。运行 `python tools/bridge.py list` 可�
 > [!WARNING]
 > 默认 [src/pair.h](src/pair.h) 中的 SSID 和密码已公开，其他人可以复制同一配对。实际运维请先生成独立凭据。此前烧录过公开凭据的两块板也需要一起更新。
 
-1. 在仓库中选择所需提交，记录完整提交号，从该提交页面下载源码 ZIP（检查 S2-Mini-Bridge/CMakeLists.txt 中的固件版本为 0.3.5），解压到独立目录，例如 `C:/tautog-build`。以下步骤在**解压副本**的 `S2-Mini-Bridge` 目录执行，避免把新生成的私密凭据提交到 Git。
-2. 将 `src/pair.h` 改名为 `src/pair.public.h`。首次执行 `pio run` 时，[配对脚本](tools/pair.py) 会在原位置创建随机 SSID 和 128 位随机口令。保留原文件时会直接使用公开凭据。
-3. 在同一个目录一次构建 AP 和 Station。妥善保存新生成的 `pair.h` 和固件包。换电脑重新编译时沿用这份私有文件，换配对密码时同时更新两块板。
+1. 在 S2-Mini-Bridge 目录构建。已有私有配对文件时，在当前 PowerShell 会话中设置 `$env:TAUTOG_PAIR_HEADER = "C:\private\pair.h"`，路径换成原文件的绝对路径。构建和打包均读取该文件。指定文件缺失时停止构建。
+2. 首次部署可在仓库外新建私有文件。用下列命令在当前用户目录生成一次，已存在同名文件时会停止。请将配对文件和固件包妥善保存。
+
+```powershell
+$env:TAUTOG_PAIR_HEADER = Join-Path $env:USERPROFILE "tautog-pair.h"
+@'
+import os, secrets
+with open(os.environ["TAUTOG_PAIR_HEADER"], "x", encoding="ascii") as f:
+    f.write('#define LINK_SSID "S2Link-' + secrets.token_hex(4) + '"\n')
+    f.write('#define LINK_KEY "' + secrets.token_hex(16) + '"\n')
+'@ | python -
+```
+
+3. 在同一会话中构建和打包 AP 与 Station。换配对密码时同时更新两块板。未指定此变量时使用工程自带的公开配对文件。
 
 ## 从源码用 PlatformIO 构建
 
@@ -45,13 +56,13 @@ python tools/test_usb_batch.py
 python tools/package_pair.py
 ```
 
-打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.5.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
+打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.6.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
 
 ## 烧录两块板
 
-解压刚生成的固件包。A 板使用 `ap` 目录，B 板使用 `station` 目录，每块板都要烧录其目录中的 3 个文件。两端桌面程序使用同一版本，当前为 0.4.1，应用握手 V3.3。
+解压刚生成的固件包。A 板使用 `ap` 目录，B 板使用 `station` 目录，每块板都要烧录其目录中的 3 个文件。两端桌面程序使用同一版本，当前为 0.4.2，应用握手 V3.3。
 
-烧录将覆盖板上原引导程序、分区表与应用，包括原厂 MicroPython。若已有需要保留的程序和数据，先备份整片 Flash。使用独立的 4 MB 开发板，避免覆盖正在使用的设备。
+烧录将覆盖板上原引导程序、分区表与应用，包括原厂 MicroPython。若已有需要保留的程序和数据，先备份整片 Flash。使用独立的 4 MB ROM、2 MB 扩展 RAM 的开发板，避免覆盖正在使用的设备。
 
 1. 一次只接一块板。按住 0，按下并松开 RST，再松开 0。用设备管理器查看新出现的 COM 号。
 2. 在解压目录打开 PowerShell。可用 Python 3.9–3.12 和 esptool 4.11。下面以 COM7 为例，请改为实际端口。
@@ -125,13 +136,13 @@ sudo python3 tools/bridge.py status
 
 排查断线时同时记录两板的阶段、代次和 reason。原因 5 表示读到 TCP 对端正常关闭，11 表示检测到套接字错误，包括连接重置和无法继续的收发错误。若关闭时排空超时，原因是 8。同一代保留最先发生的结束原因，重连后仍可查到。
 
-## 0.3.5 性能参数
+## 0.3.6 性能参数
 
-使用新解压的工程构建，避免旧的 sdkconfig.ap、sdkconfig.station 覆盖默认配置。CPU 240 MHz、编译优化 -O2，Flash 使用 80 MHz，二级引导请求 QIO。默认关闭 PSRAM，省去启动自检。需要检测外部内存时，在首次构建前将 psram.defaults 的四行追加到 sdkconfig.defaults 末尾。启用后若探测不到 PSRAM，仍可继续启动。USB DMA、收发队列和转发缓冲均留在片内。无需手工修改烧录命令中的 Flash 模式。
+升级构建前清理旧的生成文件 sdkconfig.ap、sdkconfig.station，保留 sdkconfig.defaults。CPU 240 MHz，编译优化 -O2，ROM 使用 80 MHz，二级引导请求 QIO。启动时初始化并自检 80 MHz 的扩展 RAM，容量至少 2 MB。从扩展 RAM 一次分配两个 64 KiB 环形缓冲区，重连只重置队列位置。USB DMA 和 USB 收发 FIFO 留在片内 RAM。
 
 AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取主、副信道邻近信号加权得分最低的信道，全平或扫描失败时采用 6，驱动初始化失效则按系统错误处理。启动会多花约 1 至 2 秒，连接期间保持信道。
 
-TCP 发送预算 5760 B（4 MSS），接收窗口 8640 B（6 MSS），接收邮箱 10 项。lwIP 使用单 pbuf 发送，即使短写也可能占用一整段内存。发送队列最多 16 个 pbuf，Wi-Fi 动态收发缓冲各限 12 个，给双向传输时的接收和确认保留空间。
+TCP 发送预算 11520 B（8 MSS），接收窗口 17280 B（12 MSS），接收邮箱 16 项。Wi-Fi 静态收发缓冲各 10 个、动态接收上限 24 个，发送缓存上限 16 个。Wi-Fi 与 lwIP 允许使用扩展 RAM。
 
 USB IN 和 TCP 待发数据独立计时。任一方向连续 15 秒无进展将结束当前会话，分别记录原因 9 和 10。无待发数据时不计时。正常关闭时先排空应用缓冲，再给 lwIP 最多 2 秒等待未确认数据。异常会话关闭时直接清理未确认的发送队列。
 
@@ -150,9 +161,9 @@ python tools/duplex.py --bytes 52428800 --batch 16384
 - channel、rssi 是采样时的信道和对端信号强度（dBm，0 表示无读数）。末次采样如果对端已断开，信号可能为 0。
 - mean_in 是本次转发期间提交并成功完成的非空 USB IN 传输的平均字节数，completions 是对应次数。同步、在途、失败和零长度包均排除。无有效样本时两项均为 0。时长、完成次数和等待时间显示低 32 位，平均长度按全会话累计值计算。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
 
-## 0.3.5 的批量传输
+## 0.3.6 的批量传输
 
-USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 DMA 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 4096 B。转发阶段等待 TCP 就绪或 USB 完成通知，请求 1 ms 超时，当前 ESP-IDF 在纯 TCP 等待超时时预留两个节拍。USB 通知或 TCP 就绪可提前唤醒。
+USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 DMA 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 64 KiB。每次转发最多 8192 B，小包立即转发。一个方向暂时写不动时继续缓存到该方向队列满，另一个方向仍可传输。收到 TCP 正常关闭通知后先送完已接收的数据。转发阶段等待 TCP 就绪或 USB 完成通知，请求 1 ms 超时，当前 ESP-IDF 在纯 TCP 等待超时时预留两个节拍。USB 通知或 TCP 就绪可提前唤醒。
 
 Windows 和 Linux 无线终端各预提交两次 4096 字节读取，按提交顺序消费实际收到的字节。短包可提前完成读取，零长度包不会关闭终端。两端应用的发送分块参数保持独立。
 

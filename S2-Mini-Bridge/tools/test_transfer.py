@@ -53,6 +53,16 @@ static int fcntl(int fd, int cmd, int flags) {
 static uint8_t a[N],b[N],out_a[N],out_b[N];
 static size_t at,bt,ra,rb,ticks;
 static bool linked, est_bad_magic, force_reset, draining;
+static size_t limit=N;
+static bool bulk;
+// The generated input patterns below repeat after 128 KiB. Compare in
+// place to exercise a long stream without a 400 MiB host allocation.
+#define PERIOD (128*1024)
+static void verify_bulk(const void *p, size_t n, const uint8_t *pattern, size_t *pos) {
+    assert(n && n<=BRIDGE_CHUNK && *pos+n<=limit);
+    assert(!memcmp(p,pattern+*pos%PERIOD,n));
+    *pos+=n;
+}
 static unsigned reason;
 static uint8_t est_peer[20], est_sent[20];
 static size_t est_send_off, est_recv_off;
@@ -69,7 +79,7 @@ static int mbedtls_md_hmac(const void *info, const uint8_t *k, size_t kl, const 
     return 0;
 }
 void report_link(const uint8_t *g, const uint8_t *k) { (void)k; linked = (g != NULL); }
-static bool tud_mounted(void) { return draining ? (ticks < 150) : force_reset ? (ticks < 20) : (ra < N || rb < N); }
+static bool tud_mounted(void) { return draining ? (ticks < 150) : force_reset ? (ticks < 20) : (ra < limit || rb < limit); }
 static bool tud_suspended(void) { return false; }
 static size_t pressure[2];
 #define MSG_PEEK 2
@@ -95,19 +105,30 @@ static void vTaskDelay(int n) { (void)n; assert(linked); ++voluntary; assert(++t
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 static size_t waits;
 static bool measuring, immediate, sparse, drain_only;
+static size_t fin_at;
 void perf_start(void) { assert(!measuring && !drain_only); measuring=true; }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
 bool schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
-    assert(fd==1 && tx!=usb && !(rx && space));
+    assert(fd==1 && (rx || tx || usb || space));
+    if(bulk && ticks<16) {
+        assert(!rx && !usb && tx && space);
+        assert(at==BRIDGE_BUFFER && bt==BRIDGE_BUFFER && !ra && !rb);
+    }
     ++waits;
     if (sparse) { ticks+=4; return true; }
     assert(++ticks < 200000);
     return !immediate;
 }
 static size_t min_sz(size_t x, size_t y) { return x < y ? x : y; }
-static int tud_printer_read_available(void) { return at < N; }
+static int tud_printer_read_available(void) { return at < limit; }
 static int tud_printer_read(void *p, size_t n) {
+    if(bulk) {
+        n=min_sz(n,limit-at);
+        memcpy(p,a+at%PERIOD,n);
+        at+=n;
+        return (int)n;
+    }
     n = min_sz(n, N - at); memcpy(p, a + at, n); at += n; return (int)n;
 }
 static int send(int fd, const void *p, size_t n, int flags) {
@@ -118,6 +139,12 @@ static int send(int fd, const void *p, size_t n, int flags) {
         memcpy(est_sent + est_send_off, p, take);
         est_send_off += take;
         return (int)take;
+    }
+    if(bulk) {
+        if(ticks<16) {errno=EAGAIN; return -1;}
+        n=min_sz(n,3671);
+        verify_bulk(p,n,a,&rb);
+        return (int)n;
     }
     if (failure==6) { errno=ECONNRESET; return -1; }
     if (failure==5 || ticks % 7 == 0) { errno = EAGAIN; return -1; }
@@ -132,7 +159,18 @@ static int recv(int fd, void *p, size_t n, int flags) {
         est_recv_off += take;
         return (int)take;
     }
+    if(bulk) {
+        if(bt==limit) {errno=EAGAIN;return -1;}
+        n=min_sz(n,limit-bt);
+        memcpy(p,b+bt%PERIOD,n);
+        bt+=n;
+        return (int)n;
+    }
     if (failure==7) { errno=ECONNRESET; return -1; }
+    if (fin_at) {
+        if (bt==fin_at) return 0;
+        n=min_sz(n,fin_at-bt);
+    }
     if (sparse) {
         if (bt==6400 && ra==bt) return 0;
         if (bt/64==ticks/4) { errno=EAGAIN; return -1; }
@@ -148,12 +186,14 @@ static int recv(int fd, void *p, size_t n, int flags) {
     n = min_sz(n, N - bt); memcpy(p, b + bt, n); bt += n; return (int)n;
 }
 static size_t tud_printer_write_available(void) {
+    if (bulk) return ticks<16 ? 0 : 6103;
     if (sparse) return 8192;
     if (failure && failure!=5) return 0;
     return (ticks < 200 || ticks % 5 == 0) ? 0 : (ticks % 99) + 1;
 }
 static int tud_printer_write(const void *p, size_t n) {
     assert(n > 0 && n <= tud_printer_write_available());
+    if (bulk) {verify_bulk(p,n,b,&ra);return (int)n;}
     n = min_sz(n, 47); assert(ra + n <= N); memcpy(out_a + ra, p, n); ra += n; return (int)n;
 }
 """
@@ -164,6 +204,7 @@ static void reset_est(void) {
     memcpy(est_peer, BRIDGE_AP ? "S2B3" : "S2A3", 4);
     for (size_t i = 0; i < 16; i++) est_peer[4 + i] = (uint8_t)(0x30 + i + (BRIDGE_AP ? 16 : 0));
 }
+static bridge_buffers_t buffers;
 int main(void) {
     peer_close(1, true);
     assert(linger_seconds == 2 && closed == 1);
@@ -189,22 +230,44 @@ int main(void) {
     // Full bidirectional transfer (including establish() inside transfer()) with backpressure.
     reset_est();
     for (size_t i = 0; i < N; i++) { a[i] = (uint8_t)((i * 13) ^ (i >> 9)); b[i] = (uint8_t)((i * 29) ^ (i >> 5)); }
-    transfer(1);
+    transfer(1, &buffers);
     assert(!linked && ra == N && rb == N);
     assert(waits > 0 && pressure[0] && pressure[1]);
     assert(!memcmp(out_a, b, N) && !memcmp(out_b, a, N));
 
+    // Hold both sinks closed, then recover through repeated wrap and
+    // non-aligned short writes. The last fragment ends inside a USB packet.
+    bulk=true;
+    limit=100*1024*1024+17;
+    at=rb=bt=ra=ticks=reason=0;
+    reset_est();
+    transfer(1, &buffers);
+    assert(!linked && ra==limit && rb==limit);
+    bulk=false;
+    limit=N;
+    puts("Simultaneous full queues and recovery OK: 100 MiB + 17 bytes per direction");
+    // A short burst ends with FIN while USB is stalled for 200 ms. Exercise
+    // ordinary recv, a completely full ring (MSG_PEEK) and a wrapped tail.
+    for(fin_at=BRIDGE_BUFFER-1;fin_at<=BRIDGE_BUFFER+1;fin_at++) {
+        at=rb=N; bt=ra=ticks=reason=probes_seen=0;
+        memset(out_a,0,fin_at);
+        reset_est();
+        assert(!transfer(1, &buffers));
+        assert(!linked && reason==END_TCP && ra==fin_at && bt==ra && !memcmp(out_a,b,ra));
+        if (fin_at==BRIDGE_BUFFER) assert(probes_seen>0);
+    }
+    fin_at=0;
     // 100 sparse arrivals with idle time between work periods.
     at=rb=N; bt=ra=ticks=voluntary=0; sparse=true;
     reset_est();
-    transfer(1);
+    transfer(1, &buffers);
     assert(!linked && ticks==400 && !voluntary && ra==6400 && !memcmp(out_a,b,ra));
     sparse=false;
     // Rechecking USB can cross a tick without ever blocking. A stream of
     // immediate returns must still force periodic voluntary delays.
     at=rb=N; bt=ra=ticks=voluntary=0; immediate=true; failure=2;
     reset_est();
-    transfer(1);
+    transfer(1, &buffers);
     assert(!linked && ticks>=100 && voluntary>=20);
     immediate=false; failure=0;
     // Reset signal must terminate transfer() promptly and clear link state.
@@ -212,7 +275,7 @@ int main(void) {
     pressure[1] = 0;
     force_reset = true;
     reset_est();
-    transfer(1);
+    transfer(1, &buffers);
     assert(!linked && ticks == 5 && pressure[1] == 1);
     // First send sees EAGAIN, then CLOSE while 24 bytes are pending.
     // Also cover one full block plus unread OUT data in the FIFO.
@@ -220,20 +283,23 @@ int main(void) {
     drain_only=true;
     // No ACTIVE iteration. Exercise empty CLOSE and a blocked drain with
     // a short write tail and more bytes waiting in the USB FIFO.
-    for(unsigned n=0;n<=6000;n+=6000) {
+    const unsigned tails[]={0, 24, 6000, BRIDGE_BUFFER+17};
+    for(size_t i=0;i<sizeof(tails)/sizeof(tails[0]);i++) {
+        unsigned n=tails[i];
         at=rb=N-n; bt=ra=N; reason=0; ticks=7;
         memset(out_b+rb,0,n);
-        reset_est(); assert(transfer(1));
+        reset_est(); assert(transfer(1, &buffers));
         assert(!linked && !measuring && reason==END_CLOSE && rb==N);
         if(n) assert(ticks>7 && !memcmp(out_b+N-n,a+N-n,n));
     }
     drain_only=false;
-    for(unsigned n=24;n<=6000;n+=5976) {
+    for(size_t i=1;i<sizeof(tails)/sizeof(tails[0]);i++) {
+        unsigned n=tails[i];
         reset_est();
         reason=ticks=0;
         at=rb=N-n;bt=N;
         memset(out_b+rb,0,n);
-        assert(transfer(1));
+        assert(transfer(1, &buffers));
         assert(!linked && reason==END_CLOSE && rb==N && !memcmp(out_b+N-n,a+N-n,n));
     }
     draining=false;
@@ -241,27 +307,27 @@ int main(void) {
         reset_est();
         at=rb=N;
         reason=probes_seen=ticks=bt=ra=0;
-        assert(!transfer(1));
-        assert(!linked && bt==BRIDGE_CHUNK && !ra && probes_seen>0);
-        if(failure==4) assert(reason==END_USB_STALL && ticks>=15000 && ticks<15100);
-        else assert(reason==(failure==2 ? END_TCP : END_TCP_ERROR) && ticks<110);
+        assert(!transfer(1, &buffers));
+        assert(!linked && bt==BRIDGE_BUFFER && !ra && probes_seen>0);
+        if(failure==4 || failure==2) assert(reason==END_USB_STALL && ticks>=15000 && ticks<15100);
+        else assert(reason==END_TCP_ERROR && ticks<110);
     }
     for(failure=6;failure<=7;failure++) {
         at=rb=bt=ra=ticks=reason=0;
         reset_est();
-        assert(!transfer(1) && reason==END_TCP_ERROR && !linked);
+        assert(!transfer(1, &buffers) && reason==END_TCP_ERROR && !linked);
     }
     // The peer can keep sending while our send window never reopens.
     // RX progress must not prolong TX. Exercise timer wrap and recovery.
     failure=5;
     at=rb=bt=ra=ticks=reason=0;
     reset_est();
-    assert(!transfer(1) && reason==END_TCP_STALL && ticks>=15000 && ticks<15100);
-    assert(ra>0 && rb==0 && at==BRIDGE_CHUNK && !linked);
+    assert(!transfer(1, &buffers) && reason==END_TCP_STALL && ticks>=15000 && ticks<15100);
+    assert(ra>0 && rb==0 && at==BRIDGE_BUFFER && !linked);
     failure=0;
     at=rb=bt=ra=ticks=reason=0;
     reset_est();
-    transfer(1);
+    transfer(1, &buffers);
     assert(ra==N && rb==N && !memcmp(out_a,b,N) && !memcmp(out_b,a,N));
     gate_t gate={0};
     reason=bt=0;

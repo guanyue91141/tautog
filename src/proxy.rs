@@ -35,7 +35,9 @@ const MAX_STREAMS: usize = 32;
 const HIGH_LIMIT: usize = 128;
 const LOW_LIMIT: usize = 512;
 
-const INITIAL_WINDOW: usize = 32 * 1024;
+const TERMINAL_WINDOW: usize = 32 * 1024;
+const PROXY_WINDOW: usize = 128 * 1024;
+const MAX_PROXY_DATA: usize = 4096;
 const WINDOW_STEP: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -178,12 +180,12 @@ pub struct MuxSender {
 impl MuxSender {
     pub fn new() -> Self {
         Self {
-            pty: Arc::new(Inbox::default()),
+            pty: Arc::new(Inbox::new(TERMINAL_WINDOW)),
             inner: Arc::new((
                 Mutex::new(QueueInner {
                     closed: false,
                     finishing: None,
-                    term_credit: INITIAL_WINDOW,
+                    term_credit: TERMINAL_WINDOW,
                     pending_credit: 0,
                     high: VecDeque::new(),
                     low: HashMap::new(),
@@ -202,7 +204,7 @@ impl MuxSender {
         if q.closed || q.finishing.is_some() {
             return false;
         }
-        if bytes == 0 || bytes > INITIAL_WINDOW - q.pending_credit {
+        if bytes == 0 || bytes > TERMINAL_WINDOW - q.pending_credit {
             return false;
         }
         q.pending_credit += bytes;
@@ -213,7 +215,7 @@ impl MuxSender {
     pub fn return_credit(&self, bytes: usize) -> bool {
         let (lock, cv) = &*self.inner;
         let mut q = lock.lock().unwrap();
-        if bytes == 0 || bytes > INITIAL_WINDOW - q.term_credit {
+        if bytes == 0 || bytes > TERMINAL_WINDOW - q.term_credit {
             return false;
         }
         q.term_credit += bytes;
@@ -257,7 +259,7 @@ impl MuxSender {
     }
 
     pub fn send_terminal(&self, data: &[u8], stall: Option<Duration>) -> io::Result<bool> {
-        if data.is_empty() || data.len() > INITIAL_WINDOW {
+        if data.is_empty() || data.len() > TERMINAL_WINDOW {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut q = self.wait_terminal(data.len(), stall)?;
@@ -279,7 +281,7 @@ impl MuxSender {
 
     pub fn finish_output(&self, stall: Duration) -> io::Result<()> {
         self.close_input();
-        let mut q = self.wait_terminal(INITIAL_WINDOW, Some(stall))?;
+        let mut q = self.wait_terminal(TERMINAL_WINDOW, Some(stall))?;
         if !q.closed && q.finishing.is_none() {
             q.seal(FRAME_END);
             self.inner.1.notify_all();
@@ -454,15 +456,23 @@ struct InboxState {
     eof: bool,
     closed: bool,
 }
-#[derive(Default)]
 struct Inbox {
+    limit: usize,
     state: Mutex<InboxState>,
     changed: Condvar,
 }
 impl Inbox {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
     fn push(&self, data: &[u8]) -> bool {
         let mut q = self.state.lock().unwrap();
-        if q.closed || q.eof || data.len() > INITIAL_WINDOW - q.bytes.len() {
+        if q.closed || q.eof || data.len() > self.limit - q.bytes.len() {
             return false;
         }
         if data.is_empty() {
@@ -595,7 +605,7 @@ impl StreamHandle {
             eof: AtomicU8::new(0),
             window: (
                 Mutex::new(WindowState {
-                    credit: INITIAL_WINDOW,
+                    credit: PROXY_WINDOW,
                     closed: false,
                 }),
                 Condvar::new(),
@@ -638,7 +648,7 @@ impl StreamHandle {
     fn add_credit(&self, n: usize) {
         let (lock, cv) = &self.window;
         let mut w = lock.lock().unwrap();
-        w.credit = w.credit.saturating_add(n).min(INITIAL_WINDOW);
+        w.credit = w.credit.saturating_add(n).min(PROXY_WINDOW);
         cv.notify_all();
     }
 
@@ -667,7 +677,7 @@ impl StreamHandle {
             return None;
         }
         let shared = Arc::new(tcp);
-        let rx = Arc::new(Inbox::default());
+        let rx = Arc::new(Inbox::new(PROXY_WINDOW));
         *self.tcp.lock().unwrap() = Some(shared.clone());
         *self.out_tx.lock().unwrap() = Some(rx.clone());
         if self.is_closed() {
@@ -711,7 +721,7 @@ impl ProxyHub {
         kib: u8,
     ) -> Self {
         // Keep proxy data chunks bounded so terminal keystrokes interleave smoothly over Bluetooth.
-        let proxy_chunk = ((kib as usize) * 1024).clamp(512, 2048);
+        let proxy_chunk = ((kib as usize) * 1024).clamp(512, MAX_PROXY_DATA);
         Self {
             inner: Arc::new(Mutex::new(HubInner {
                 listener: None,
@@ -855,7 +865,7 @@ impl ProxyHub {
                     }
                 }
             }
-            FRAME_PROXY_DATA if (1..=2048).contains(&body.len()) => {
+            FRAME_PROXY_DATA if (1..=MAX_PROXY_DATA).contains(&body.len()) => {
                 if let Some(s) = self.get(id) {
                     let sent = {
                         let guard = s.out_tx.lock().unwrap();
@@ -895,7 +905,7 @@ impl ProxyHub {
             }
             FRAME_PROXY_WINDOW if body.len() == 4 => {
                 let credit = u32::from_be_bytes(body.try_into().unwrap()) as usize;
-                if !(1..=INITIAL_WINDOW).contains(&credit) {
+                if !(1..=PROXY_WINDOW).contains(&credit) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "无效代理窗口增量",
@@ -1402,7 +1412,7 @@ mod tests {
         let mut idle = local_stream(&hub, 1);
         let mut stuck = local_stream(&hub, 2);
         let rx = frames(&sender);
-        stuck.write_all(&[7; INITIAL_WINDOW]).unwrap();
+        stuck.write_all(&[7; PROXY_WINDOW]).unwrap();
         let mut total = 0;
         loop {
             let f = rx.recv_timeout(Duration::from_secs(4)).unwrap();
@@ -1413,7 +1423,7 @@ mod tests {
             assert_eq!(f[0], FRAME_PROXY_DATA);
             total += f.len() - PROXY_HEADER;
         }
-        assert_eq!(total, INITIAL_WINDOW);
+        assert_eq!(total, PROXY_WINDOW);
         assert!(hub.get(2).is_none());
         assert_eq!(hub.stats.snapshot().2, 1);
         assert!(sender.send_term(b"ok"));
@@ -1434,7 +1444,7 @@ mod tests {
         hub.stall = Duration::from_millis(250);
         let _peer = local_stream(&hub, 1);
         let rx = frames(&sender);
-        let mut credit = INITIAL_WINDOW;
+        let mut credit = PROXY_WINDOW;
         let mut sent = 0;
         let mut payload = 1u64.to_be_bytes().to_vec();
         payload.resize(ID_BYTES + hub.proxy_chunk, 42);
@@ -1454,7 +1464,7 @@ mod tests {
             assert_eq!(frame[0], FRAME_PROXY_WINDOW);
             credit += u32::from_be_bytes(frame[9..].try_into().unwrap()) as usize;
         }
-        assert!(sent > INITIAL_WINDOW);
+        assert!(sent > PROXY_WINDOW);
         assert_eq!(hub.stats.snapshot().2, 0);
         assert!(hub.get(1).is_none());
         assert!(sender.send_term(b"live"));
@@ -1522,12 +1532,36 @@ mod tests {
     }
 
     #[test]
+    fn proxy_bulk_limits_are_independent_of_terminal_input() {
+        let sender = MuxSender::new();
+        assert!(sender.pty.push(&[0; TERMINAL_WINDOW]));
+        assert!(!sender.pty.push(&[1]));
+        let hub = ProxyHub::new(sender, Arc::default(), true, true, 8);
+        assert_eq!(hub.proxy_chunk, MAX_PROXY_DATA);
+        let stream = hub.register_server_stream(1).unwrap();
+        let inbox = Arc::new(Inbox::new(PROXY_WINDOW));
+        *stream.out_tx.lock().unwrap() = Some(inbox.clone());
+        let mut data = 1u64.to_be_bytes().to_vec();
+        data.resize(ID_BYTES + MAX_PROXY_DATA, 42);
+        for _ in 0..PROXY_WINDOW / MAX_PROXY_DATA {
+            hub.handle_frame(FRAME_PROXY_DATA, &data).unwrap();
+        }
+        assert!(!inbox.push(&[1]));
+        let OutMsg::Data(bytes) = inbox.recv() else {
+            panic!()
+        };
+        assert_eq!(bytes, vec![42; PROXY_WINDOW]);
+        data.push(1);
+        assert!(hub.handle_frame(FRAME_PROXY_DATA, &data).is_err());
+    }
+
+    #[test]
     fn terminal_input_credit_is_bounded_and_stop_wakes_senders() {
         let sender = MuxSender::new();
         for _ in 0..32 {
             assert!(sender.send_term(&[0; 1024]));
         }
-        assert!(!sender.return_credit(INITIAL_WINDOW + 1));
+        assert!(!sender.return_credit(TERMINAL_WINDOW + 1));
         assert!(sender.return_credit(1));
         assert!(sender.send_term(b"x"));
         let tx = sender.clone();
@@ -1590,9 +1624,9 @@ mod tests {
     fn fragmented_window_delivers_all_bytes_before_eof() {
         let hub = ProxyHub::new(MuxSender::new(), Arc::new(Stats::default()), true, true, 8);
         let stream = hub.register_server_stream(1).unwrap();
-        let inbox = Arc::new(Inbox::default());
+        let inbox = Arc::new(Inbox::new(PROXY_WINDOW));
         *stream.out_tx.lock().unwrap() = Some(inbox.clone());
-        for n in 0..INITIAL_WINDOW {
+        for n in 0..PROXY_WINDOW {
             hub.handle_frame(
                 FRAME_PROXY_DATA,
                 &[&1u64.to_be_bytes()[..], &[n as u8]].concat(),
@@ -1607,12 +1641,12 @@ mod tests {
         };
         assert_eq!(
             bytes,
-            (0..INITIAL_WINDOW).map(|n| n as u8).collect::<Vec<_>>()
+            (0..PROXY_WINDOW).map(|n| n as u8).collect::<Vec<_>>()
         );
         assert!(matches!(inbox.recv(), OutMsg::Eof));
         assert!(!inbox.push(&[1]));
-        let inbox = Inbox::default();
-        assert!(inbox.push(&[0; INITIAL_WINDOW]));
+        let inbox = Inbox::new(PROXY_WINDOW);
+        assert!(inbox.push(&[0; PROXY_WINDOW]));
         assert!(!inbox.push(&[1]));
         inbox.close();
         assert!(matches!(inbox.recv(), OutMsg::Close));

@@ -9,7 +9,10 @@ enum { LINKS, EXPIRED, USB_FULL, TCP_WAIT, USB_PEAK, DMA_DONE, TCP_TX, TCP_RX,
        WIFI_LOST, LAST_REASON, RSSI, SESSIONS };
 typedef struct { uint8_t token[32], phase, role; } snapshot_t;
 
-enum { BRIDGE_CHUNK = 4096 };
+enum { BRIDGE_CHUNK = 8192, BRIDGE_BUFFER = 64 * 1024 };
+typedef struct {
+    uint8_t tx[BRIDGE_BUFFER], rx[BRIDGE_BUFFER];
+} bridge_buffers_t;
 void schedule_wake(void);
 bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space);
 void perf_start(void);
@@ -23,7 +26,7 @@ void usb_start(void);
 void radio_start(void);
 bool station_ready(uint32_t *gateway);
 int peer_socket(void);
-bool transfer(int fd);
+bool transfer(int fd, bridge_buffers_t *buffers);
 void peer_close(int fd, bool drained);
 void report_link(const uint8_t *generation, const uint8_t *key);
 snapshot_t session_snapshot(void);

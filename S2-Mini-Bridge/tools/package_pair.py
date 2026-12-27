@@ -1,6 +1,7 @@
 """Verify and package the two locally paired PlatformIO builds."""
 from pathlib import Path
 import hashlib
+import os
 import re
 import struct
 import zipfile
@@ -43,10 +44,14 @@ def validate(role, secrets):
     config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
     for key, value in {
         "ESP_DEFAULT_CPU_FREQ_MHZ": 240, "COMPILER_OPTIMIZATION_PERF": 1,
-        "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 5760,
-        "LWIP_TCP_WND_DEFAULT": 8640, "LWIP_TCP_RECVMBOX_SIZE": 10,
+        "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 11520,
+        "LWIP_TCP_WND_DEFAULT": 17280, "LWIP_TCP_RECVMBOX_SIZE": 16,
         "LWIP_TCP_MSS": 1440, "LWIP_TCP_OVERSIZE_MSS": 1, "LWIP_SO_LINGER": 1,
-        "ESP_WIFI_DYNAMIC_TX_BUFFER_NUM": 12, "ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": 12,
+        "SPIRAM": 1, "SPIRAM_BOOT_INIT": 1, "SPIRAM_MEMTEST": 1,
+        "SPIRAM_SPEED_80M": 1, "SPIRAM_USE_CAPS_ALLOC": 1, "SPIRAM_TRY_ALLOCATE_WIFI_LWIP": 1,
+        "ESP_WIFI_STATIC_RX_BUFFER_NUM": 10, "ESP_WIFI_STATIC_TX_BUFFER_NUM": 10,
+        "ESP_WIFI_CACHE_TX_BUFFER_NUM": 16, "ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": 24,
+        "ESP_WIFI_RX_BA_WIN": 6,
         "FREERTOS_UNICORE": 1, "FREERTOS_HZ": 1000, "FREERTOS_GENERATE_RUN_TIME_STATS": 1,
         "FREERTOS_RUN_TIME_COUNTER_TYPE_U64": 1, "FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER": 1,
         "ESPTOOLPY_FLASHMODE_QIO": 1, "ESPTOOLPY_FLASHFREQ_80M": 1,
@@ -55,10 +60,8 @@ def validate(role, secrets):
             raise ValueError(f"{role}: stale CONFIG_{key}, rebuild in a clean directory")
     if "#define CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE 1" in config:
         raise ValueError(f"{role}: unexpected station power-saving mode")
-    if "#define CONFIG_SPIRAM 1" in config:
-        for option in ("SPIRAM_SPEED_80M", "SPIRAM_IGNORE_NOTFOUND", "SPIRAM_USE_CAPS_ALLOC"):
-            if f"#define CONFIG_{option} 1" not in config:
-                raise ValueError(f"{role}: unexpected PSRAM profile: {option}")
+    if "#define CONFIG_SPIRAM_IGNORE_NOTFOUND 1" in config:
+        raise ValueError(f"{role}: external RAM must be mandatory")
     parts = {name: (directory / (name + ".bin")).read_bytes()
              for name in ("bootloader", "partitions", "firmware")}
     flash = (directory / "flash_args").read_text()
@@ -93,7 +96,11 @@ def validate(role, secrets):
 def main():
     if not __debug__:
         raise RuntimeError("Run without -O")
-    secrets = re.findall(rb'"([^"]+)"', (ROOT / "src" / "pair.h").read_bytes())
+    header = os.environ.get("TAUTOG_PAIR_HEADER")
+    cfg = Path(header) if header else ROOT / "src" / "pair.h"
+    if not cfg.is_absolute():
+        raise ValueError("TAUTOG_PAIR_HEADER must be an absolute path")
+    secrets = re.findall(rb'"([^"]+)"', cfg.read_bytes())
     assert len(secrets) == 2 and len(secrets[1]) == 32
     builds = {role: validate(role, secrets) for role in ROLES}
     assert builds["ap"]["firmware"] != builds["station"]["firmware"]

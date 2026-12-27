@@ -20,7 +20,7 @@ const MAX: usize = 8192;
 use crate::proxy::{FRAME_ACK, FRAME_END, FRAME_TERM_WINDOW, PtyInput};
 const S2_PROLOGUE: &[u8] = b"tautog/s2/v3.3";
 const PROTO_TERM: &[u8] = b"terminal";
-const PROTO_MUX: &[u8] = b"tautog/mux/v4";
+const PROTO_MUX: &[u8] = b"tautog/mux/v5";
 
 enum SessionMode {
     Terminal,
@@ -1943,7 +1943,7 @@ mod tests {
             b"hello-pty"
         );
 
-        // 2. Connect through SOCKS5 proxy using IPv4 payload > 32 KiB (exercises credit flow control!)
+        // 2. Connect through SOCKS5 proxy using IPv4 payload > 128 KiB (exercises credit flow control!)
         let mut app = TcpStream::connect(socks_addr).unwrap();
         app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         app.write_all(&[0x05, 0x01, 0x00]).unwrap();

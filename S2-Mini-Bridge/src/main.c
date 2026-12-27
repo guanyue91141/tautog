@@ -1,6 +1,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
+#include "esp_psram.h"
 #include "lwip/sockets.h"
 #include "tusb.h"
 #include "bridge.h"
@@ -23,12 +25,12 @@ void tud_printer_tx_complete_cb(uint8_t itf)
 
 static void bridge(void *arg)
 {
-    (void)arg;
+    bridge_buffers_t *buffers = arg;
     for (;;) {
         if (tud_mounted() && !tud_suspended()) {
             int fd = peer_socket();
             if (fd >= 0) {
-                bool drained = transfer(fd);
+                bool drained = transfer(fd, buffers);
                 peer_close(fd, drained);
             }
         }
@@ -38,9 +40,13 @@ static void bridge(void *arg)
 
 void app_main(void)
 {
+    // Allocate once, before Wi-Fi starts. Never borrow internal DMA RAM for these queues.
+    ESP_ERROR_CHECK(esp_psram_get_size() >= 2 * 1024 * 1024 ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    bridge_buffers_t *buffers = heap_caps_malloc(sizeof(*buffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(buffers ? ESP_OK : ESP_ERR_NO_MEM);
     usb_start();
     radio_start();
-    BaseType_t ok = xTaskCreate(bridge, "bridge", 6144, NULL, 5, NULL);
+    BaseType_t ok = xTaskCreate(bridge, "bridge", 6144, buffers, 5, NULL);
     ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 

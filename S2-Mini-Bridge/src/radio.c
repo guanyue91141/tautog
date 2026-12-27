@@ -8,7 +8,7 @@
 #include "esp_netif.h"
 #include "nvs_flash.h"
 #include "bridge.h"
-#include "pair.h"
+#include TAUTOG_PAIR_HEADER
 
 #ifndef BRIDGE_AP
 #error Select ap or station

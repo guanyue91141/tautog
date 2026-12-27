@@ -11,7 +11,7 @@
 #include "lwip/tcp.h"
 #include "tusb.h"
 #include "bridge.h"
-#include "pair.h"
+#include TAUTOG_PAIR_HEADER
 
 #ifndef BRIDGE_AP
 #error Select ap or station
@@ -132,7 +132,7 @@ static bool gate_step(int fd, gate_t *g, snapshot_t s)
     return true;
 }
 
-// A full IN FIFO suspends TCP reads, not link supervision. MSG_PEEK sees
+// When the receive queue fills, keep supervising the link. MSG_PEEK sees
 // an orderly shutdown without consuming payload. If unread TCP bytes mask
 // FIN, bound the time a stalled host can hold this generation.
 typedef struct {
@@ -140,9 +140,9 @@ typedef struct {
     TickType_t since, checked;
 } progress_t;
 
-// Each direction owns one bounded pending block. Only actual progress in
-// that direction resets its clock. Idle sessions have no pending bytes.
-static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason)
+// Only a successful downstream write resets that direction's stall clock.
+// Reading ahead into a queue does not count as downstream progress.
+static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason, bool *peer_eof)
 {
     if (!stalled) {
         watch->waiting = false;
@@ -158,7 +158,7 @@ static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason)
         return false;
     }
     // The regular receive path already observes socket errors and FIN.
-    if (reason != END_USB_STALL ||
+    if (!peer_eof || *peer_eof ||
         (TickType_t)(now - watch->checked) < pdMS_TO_TICKS(100)) return true;
     watch->checked = now;
     int error = 0;
@@ -170,10 +170,39 @@ static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason)
     }
     uint8_t byte;
     int n = recv(fd, &byte, 1, MSG_PEEK);
+    if (n == 0) {
+        *peer_eof = true;
+        return true;
+    }
     return tcp_alive(n);
 }
 
-bool transfer(int fd)
+// Only the bridge task touches the queues. Expose contiguous spans directly
+// to TinyUSB's FIFO API and lwIP. The USB DMA staging buffers stay internal.
+typedef struct {
+    uint8_t *data;
+    size_t head, used;
+} queue_t;
+
+static size_t span(size_t offset, size_t available)
+{
+    size_t n = BRIDGE_BUFFER - offset;
+    if (n > available) n = available;
+    return n > BRIDGE_CHUNK ? BRIDGE_CHUNK : n;
+}
+
+static size_t tail(const queue_t *q)
+{
+    return (q->head + q->used) % BRIDGE_BUFFER;
+}
+
+static void consume(queue_t *q, size_t n)
+{
+    q->used -= n;
+    q->head = q->used ? (q->head + n) % BRIDGE_BUFFER : 0;
+}
+
+bool transfer(int fd, bridge_buffers_t *buffers)
 {
     int one = 1, idle = 4, probes = 3;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -188,10 +217,9 @@ bool transfer(int fd)
         return false;
     }
 
-    // One owner per FIFO. Keep unsent tails instead of dropping short writes.
-    // DWC2 has no single-EP DMA abort, so hosts synchronize on generation markers after reset.
-    static uint8_t tx[BRIDGE_CHUNK], rx[BRIDGE_CHUNK];
-    size_t sent = 0, got = 0, tx_size = 0, rx_size = 0;
+    // Storage survives reconnects, but no queue indices cross a generation.
+    queue_t tx = {.data = buffers->tx}, rx = {.data = buffers->rx};
+    bool peer_eof = false;
     gate_t gate = {0};
     progress_t to_usb = {0}, to_tcp = {0};
     bool started = false, measuring = false;
@@ -222,22 +250,23 @@ bool transfer(int fd)
             if (measuring) perf_start();
         }
         bool progressed = false;
-        if (sent == tx_size && tud_printer_read_available()) {
-            tx_size = tud_printer_read(tx, sizeof(tx));
-            sent = 0;
-            if (tx_size) progressed = true;
+        if (!peer_eof && tx.used < BRIDGE_BUFFER && tud_printer_read_available()) {
+            size_t at = tail(&tx);
+            size_t n = tud_printer_read(tx.data + at, span(at, BRIDGE_BUFFER - tx.used));
+            tx.used += n;
+            if (n) progressed = true;
         }
-        if (draining && sent == tx_size) {
+        if (draining && !tx.used) {
             session_end(END_CLOSE);
             break;
         }
         bool blocked = false;
-        if (sent < tx_size) {
-            int n = send(fd, tx + sent, tx_size - sent, 0);
+        if (!peer_eof && tx.used) {
+            int n = send(fd, tx.data + tx.head, span(tx.head, tx.used), 0);
             if (!tcp_alive(n)) break;
             if (n > 0) {
                 bytes += n;
-                sent += n;
+                consume(&tx, n);
                 diag_add(TCP_TX, n);
                 progressed = true;
             } else {
@@ -248,30 +277,34 @@ bool transfer(int fd)
             if (blocked) diag_add(TCP_WAIT, 1);
             if (measuring) perf_wait(blocked);
         }
-        if (!healthy(&to_tcp, fd, blocked, END_TCP_STALL)) break;
-        if (!draining && got == rx_size) {
-            int n = recv(fd, rx, sizeof(rx), 0);
-            if (!tcp_alive(n)) break;
-            if (n > 0) {
-                rx_size = n;
+        if (!healthy(&to_tcp, fd, blocked, END_TCP_STALL, NULL)) break;
+        if (!draining && !peer_eof && rx.used < BRIDGE_BUFFER) {
+            size_t at = tail(&rx);
+            int n = recv(fd, rx.data + at, span(at, BRIDGE_BUFFER - rx.used), 0);
+            if (n == 0) {
+                // Read-ahead can observe FIN while a short USB write is still pending.
+                peer_eof = true;
+            } else if (!tcp_alive(n)) {
+                break;
+            } else if (n > 0) {
+                rx.used += n;
                 diag_add(TCP_RX, n);
-                got = 0;
                 progressed = true;
             }
         }
         bool stalled = false;
-        if (!draining && got < rx_size) {
+        if (!draining && rx.used) {
             stalled = true;
             // TinyUSB's printer TX FIFO overwrites unread bytes on overflow.
             size_t space = tud_printer_write_available();
             // Count each continuous full period once, independent of loop speed.
             if (!space && !usb_full) diag_add(USB_FULL, 1);
             usb_full = !space;
-            size_t count = rx_size - got;
+            size_t count = span(rx.head, rx.used);
             if (count > space) count = space;
             if (count) {
-                size_t written = tud_printer_write(rx + got, count);
-                got += written;
+                size_t written = tud_printer_write(rx.data + rx.head, count);
+                consume(&rx, written);
                 diag_peak(CFG_TUD_PRINTER_TX_BUFSIZE - space + written);
                 bytes += written;
                 if (written) {
@@ -281,7 +314,11 @@ bool transfer(int fd)
             }
             tud_printer_write_flush();
         }
-        if (!healthy(&to_usb, fd, stalled, END_USB_STALL)) break;
+        if (peer_eof && (!rx.used || draining)) {
+            session_end(END_TCP);
+            break;
+        }
+        if (!healthy(&to_usb, fd, stalled, END_USB_STALL, &peer_eof)) break;
         if (measuring) perf_sample(false);
         TickType_t now = xTaskGetTickCount();
         if (bytes >= 32768 || (TickType_t)(now - slice) >= pdMS_TO_TICKS(4)) {
@@ -290,8 +327,9 @@ bool transfer(int fd)
             slice = xTaskGetTickCount();
             bytes = 0;
         } else if (!progressed) {
-            if (schedule_wait(fd, !draining && got == rx_size, sent < tx_size,
-                              sent == tx_size, !draining && got < rx_size)) {
+            if (schedule_wait(fd, !peer_eof && !draining && rx.used < BRIDGE_BUFFER,
+                              !peer_eof && tx.used, !peer_eof && tx.used < BRIDGE_BUFFER,
+                              !draining && rx.used)) {
                 slice = xTaskGetTickCount();
                 bytes = 0;
             }

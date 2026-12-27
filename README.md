@@ -38,7 +38,7 @@ flowchart LR
   <img src="docs/images/esp32-s2-mini.jpg" width="460" alt="紫色 ESP32-S2-Mini 开发板，左侧为 USB-C、RST 和 0 按键，右侧为板载天线">
 </p>
 
-图示为带 PSRAM 的版本，板面约 34 × 25 mm。固件不依赖 PSRAM。选购时核对 **ESP32-S2 芯片、4 MB Flash、原生 USB**，只接串口转换芯片的 USB 接口无法运行此桥接固件。[板型规格](https://www.wemos.cc/en/latest/s2/s2_mini.html) · [按键与烧录步骤](S2-Mini-Bridge/README.md)
+图示为带 PSRAM 的版本，板面约 34 × 25 mm。选购时核对 **ESP32-S2 芯片、2 MB 扩展 RAM、4 MB ROM、原生 USB**，只接串口转换芯片的 USB 接口无法运行此桥接固件。[板型规格](https://www.wemos.cc/en/latest/s2/s2_mini.html) · [按键与烧录步骤](S2-Mini-Bridge/README.md)
 
 ## 第一次连接
 
@@ -53,7 +53,7 @@ flowchart LR
 - **终端**支持 Windows CMD、Windows PowerShell 和 Linux Bash、Zsh、Sh。固定 80 × 24，支持中文输入、彩色输出、滚轮回看和粘贴。鼠标拖选后按 Ctrl+C 复制，无选区时 Ctrl+C 中断前台任务。
 - **会话**使用 Noise 加密。蓝牙通过 SPAKE2 协商密钥。无线模式从板卡取得会话密钥。服务端在断线后等待原设备，重新连接会启动新的 Shell。
 - **可选网络代理**需要双方启用。代理就绪后，客户端可点击「打开代理浏览器」，通过服务端访问网络。支持已安装的 Chromium 和 Google Chrome。仅做终端维护时保持关闭。网络隔离要求和授权范围见[使用说明](交付/使用说明.md)。
-- **版本**两端桌面程序统一使用 0.4.1，应用握手 V3.3，S2 固件 0.3.5，USB 控制协议 V3，终端与代理复用协议 V4。
+- **版本**两端桌面程序统一使用 0.4.2，应用握手 V3.3，S2 固件 0.3.6，USB 控制协议 V3，终端与代理复用协议 V5。
 - **Linux USB 授权**用普通账户打开无线模式。程序按需为本次接入的板卡申请读写权限。若提示权限不足，请点「刷新」并按[使用说明](交付/使用说明.md#linux-无线授权)完成系统授权。
 - **验证**本版在 Windows 和 WSL Linux 运行桌面回环测试及固件模拟测试。测试范围和历次双板测量见[测试报告](交付/测试报告.md)，新版本双板验收见[真机测试方案](交付/真机测试方案.md)。
 

@@ -45,6 +45,6 @@ cargo test --release --locked --no-default-features
 
 ## S2 Mini 固件
 
-安装 PlatformIO Core、Python 3 和主机端 GCC。建议将固件工程解压到纯英文短路径。进入 [S2-Mini-Bridge](S2-Mini-Bridge/README.md)，先按说明生成独立配对凭据，再执行 `pio run`，默认同时构建 AP 与 Station。
+安装 PlatformIO Core、Python 3 和主机端 GCC。Windows 建议使用纯英文短路径。进入 [S2-Mini-Bridge](S2-Mini-Bridge/README.md)，已有配对文件时将 TAUTOG_PAIR_HEADER 设为其绝对路径。首次部署按说明生成私有配对文件。执行 `pio run` 同时构建 AP 与 Station，在同一会话中打包。
 
 工程将依赖版本固定在 [platformio.ini](S2-Mini-Bridge/platformio.ini) 与 [dependencies.lock](S2-Mini-Bridge/dependencies.lock)。六个测试脚本和成对打包步骤见[固件构建说明](S2-Mini-Bridge/README.md#从源码用-platformio-构建)。新生成的固件包包含你的配对密码，请保留在本地。
