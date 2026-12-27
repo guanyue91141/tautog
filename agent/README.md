@@ -10,7 +10,7 @@ Windows 主机通过本地 stdio 服务连接远端 Bash。服务名为 `tautog`
 ./agent/install.ps1
 ```
 
-安装程序使用与 `build.ps1` 相同的 Cargo 缓存，校验终端接口版本，安装到 `%LOCALAPPDATA%\tautog-mcp` 并注册 `tautog`。用 `codex mcp get tautog` 检查注册。后续执行 `./build.ps1` 会同步已安装的客户端和适配器，保留服务启用状态。更新前先断开 MCP 终端，更新后重新加载该服务或新开宿主会话，让已启动的 Python 进程读取新脚本。
+安装程序使用与 `build.ps1` 相同的 Cargo 缓存，校验终端接口版本，安装到 `%LOCALAPPDATA%\tautog-mcp` 并注册 `tautog`。同时把项目 `.agents/skills/tautog/SKILL.md` 同步到用户级 `%USERPROFILE%\.agents\skills\tautog`，供 Codex 加载。用 `codex mcp get tautog` 检查注册。后续执行 `./build.ps1` 会同步已安装的客户端、适配器和 skill，保留服务启用状态。更新前先断开 MCP 终端，更新后重新加载该服务或新开宿主会话，让已启动的 Python 进程读取新脚本。
 
 ## 共用桌面 Bash
 

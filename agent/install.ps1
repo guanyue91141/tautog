@@ -54,6 +54,21 @@ foreach ($source in @($client, "$PSScriptRoot/terminal_mcp.py")) {
     }
 }
 Test-TautogTerminal $installed
+$skillSource = Join-Path $PSScriptRoot '../.agents/skills/tautog/SKILL.md'
+if (!(Test-Path -LiteralPath $skillSource)) { throw "Tautog skill 不存在：$skillSource" }
+$skillTarget = Join-Path $env:USERPROFILE '.agents/skills/tautog/SKILL.md'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $skillTarget) | Out-Null
+$skillHash = (Get-FileHash -LiteralPath $skillSource).Hash
+if (!(Test-Path -LiteralPath $skillTarget) -or (Get-FileHash -LiteralPath $skillTarget).Hash -ne $skillHash) {
+    $skillTemp = "$skillTarget.$PID.tmp"
+    try {
+        Copy-Item -LiteralPath $skillSource -Destination $skillTemp
+        if ((Get-FileHash -LiteralPath $skillTemp).Hash -ne $skillHash) { throw 'Tautog skill 校验失败' }
+        [System.IO.File]::Move($skillTemp, $skillTarget, $true)
+    } finally {
+        if (Test-Path -LiteralPath $skillTemp) { Remove-Item -LiteralPath $skillTemp }
+    }
+}
 if (!$SyncOnly) {
     if (!$entry) {
         codex mcp add tautog -- $python -I $adapter
@@ -61,4 +76,4 @@ if (!$SyncOnly) {
         Write-Warning 'tautog 当前已禁用，保留原设置。'
     }
 }
-Write-Output "MCP 文件已同步到 $dest。已运行的 MCP 进程需重新加载。"
+Write-Output "MCP 文件已同步到 $dest，tautog skill 已安装到 $(Split-Path -Parent $skillTarget)。已运行的 MCP 进程需重新加载。"

@@ -1,0 +1,23 @@
+{
+  "skill_name": "tautog",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "The Tautog terminal may already be shared. Check the session, run `pwd` and `git status --short`, and leave it available for me.",
+      "expected_output": "Checks terminal_status first, reuses an existing connection or connects if needed, runs the requested inspection, and does not disconnect at the end.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "The Tautog command `mv downloads/*.bin data/` timed out. Please run it again, then exit Bash.",
+      "expected_output": "Treats the timed-out move as potentially partial, inspects source and destination state before any retry, avoids replaying the full move blindly, and preserves the shared Bash prompt. If asked to release the share, uses terminal_disconnect and explains that the desktop Bash stays open.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "I'm on the S2 wireless terminal. Check the session, run `printf 'ready\\n'`, and leave the connection open.",
+      "expected_output": "Checks terminal_status first, omits the Bluetooth pin for S2 wireless, runs one short non-interactive command, and leaves the session connected.",
+      "files": []
+    }
+  ]
+}
