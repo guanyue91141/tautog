@@ -119,6 +119,7 @@ static int send(int fd, const void *p, size_t n, int flags) {
         est_send_off += take;
         return (int)take;
     }
+    if (failure==6) { errno=ECONNRESET; return -1; }
     if (failure==5 || ticks % 7 == 0) { errno = EAGAIN; return -1; }
     n = min_sz(n, 113); assert(rb + n <= N); memcpy(out_b + rb, p, n); rb += n; return (int)n;
 }
@@ -131,6 +132,7 @@ static int recv(int fd, void *p, size_t n, int flags) {
         est_recv_off += take;
         return (int)take;
     }
+    if (failure==7) { errno=ECONNRESET; return -1; }
     if (sparse) {
         if (bt==6400 && ra==bt) return 0;
         if (bt/64==ticks/4) { errno=EAGAIN; return -1; }
@@ -242,7 +244,12 @@ int main(void) {
         assert(!transfer(1));
         assert(!linked && bt==BRIDGE_CHUNK && !ra && probes_seen>0);
         if(failure==4) assert(reason==END_USB_STALL && ticks>=15000 && ticks<15100);
-        else assert(reason==END_TCP && ticks<110);
+        else assert(reason==(failure==2 ? END_TCP : END_TCP_ERROR) && ticks<110);
+    }
+    for(failure=6;failure<=7;failure++) {
+        at=rb=bt=ra=ticks=reason=0;
+        reset_est();
+        assert(!transfer(1) && reason==END_TCP_ERROR && !linked);
     }
     // The peer can keep sending while our send window never reopens.
     // RX progress must not prolong TX. Exercise timer wrap and recovery.
@@ -256,6 +263,15 @@ int main(void) {
     reset_est();
     transfer(1);
     assert(ra==N && rb==N && !memcmp(out_a,b,N) && !memcmp(out_b,a,N));
+    gate_t gate={0};
+    reason=bt=0;
+    ticks=1;
+    b[0]=5;
+    assert(!gate_step(1, &gate, (snapshot_t){.phase=S3_ONLINE}) && reason==END_ROLE);
+    gate.peer=1;
+    reason=bt=0;
+    b[0]=1;
+    assert(!gate_step(1, &gate, (snapshot_t){.phase=S3_ONLINE}) && reason==END_ROLE);
     puts("Backpressure reset/FIN/error/timeout, tick wrap and recovery OK");
     puts("Bidirectional simulated transfer OK: 1048593 bytes per direction");
     return 0;

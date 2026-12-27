@@ -181,6 +181,17 @@ pub struct Journal {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Journal {
+    pub fn diagnostic(&mut self, line: &str) {
+        // The server also prints proxy destinations on stderr. Persist only
+        // transport counters and stream failures, never arbitrary log lines.
+        if line.starts_with("USB IN 提交 ") || line.starts_with("代理流 #") {
+            self.record("系统", "诊断", line);
+        }
+    }
+    pub fn finish(&mut self, reason: &str) {
+        self.record("系统", "结束", reason);
+        self.sender.take();
+    }
     pub fn start(&mut self, medium: &str, target: &str) {
         let dir = match directory() {
             Ok(d) => d,
@@ -232,8 +243,7 @@ impl Journal {
 }
 impl Drop for Journal {
     fn drop(&mut self) {
-        self.record("系统", "结束", "客户端已关闭会话");
-        self.sender.take();
+        self.finish("会话记录结束，未收到退出原因");
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -446,8 +456,8 @@ impl Browser {
             }
         }
         let mut open = true;
-        Window::new("客户端历史 · UTC").open(&mut open).default_size([820.,490.]).show(ctx,|ui|{
-            ui.label("记录可见回显和输出，可能含敏感文本。导出文件请自行保管，清理策略仅适用于原始记录。");
+        Window::new("会话历史 · UTC").open(&mut open).default_size([820.,490.]).show(ctx,|ui|{
+            ui.label("服务端记录系统事件。客户端还记录可见回显和输出，可能含敏感文本。导出文件请自行保管。");
             ui.add_enabled_ui(self.wait.is_none(), |ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.add(TextEdit::singleline(&mut self.query.session).hint_text("会话编号").desired_width(115.));
@@ -553,6 +563,30 @@ mod tests {
             fs::remove_file(path).unwrap()
         }
         fs::remove_dir(dir).unwrap()
+    }
+    #[test]
+    fn diagnostics_exclude_destinations_and_keep_the_actual_exit_once() {
+        let dir = std::env::temp_dir().join(format!("tautog-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        {
+            let mut j = Journal::default();
+            j.open(dir.clone());
+            j.diagnostic("代理连接 #7  private.test:443");
+            j.diagnostic("USB IN 提交 123");
+            j.diagnostic("代理流 #7 发送转发停滞 60 秒");
+            j.toggle();
+            j.diagnostic("代理流 #8 paused");
+            j.toggle();
+            j.finish("无线链路已断开 · 原因 10");
+        }
+        let files = files(&dir).unwrap();
+        assert_eq!(files.len(), 1);
+        let data = fs::read_to_string(&files[0]).unwrap();
+        assert!(data.contains("USB IN 提交 123") && data.contains("代理流 #7"));
+        assert!(data.contains("原因 10") && !data.contains("未收到退出原因"));
+        assert!(!data.contains("private.test") && !data.contains("paused"));
+        fs::remove_file(&files[0]).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn visible_only_and_export() {

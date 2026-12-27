@@ -55,6 +55,14 @@ static bool retryable(void)
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
+// A reset or a fatal socket error must not be reported as an orderly EOF.
+static bool tcp_alive(int n)
+{
+    if (n > 0 || (n < 0 && retryable())) return true;
+    session_end(n == 0 ? END_TCP : END_TCP_ERROR);
+    return false;
+}
+
 // An endpoint may still complete an old DMA after FIFO clear. The host
 // waits for an echo of its fresh token before it can send S3_READY on EP0.
 typedef struct {
@@ -99,15 +107,18 @@ static bool gate_step(int fd, gate_t *g, snapshot_t s)
     synchronize(g, &s);
     if (!g->announced && s.phase == S3_READY) {
         int n = send(fd, &s.role, 1, 0);
-        if (n == 0 || (n < 0 && !retryable())) return false;
+        if (!tcp_alive(n)) return false;
         g->announced = n == 1;
     }
     if (!g->peer || !g->announced) {
         uint8_t b;
         int n = recv(fd, &b, 1, g->peer ? MSG_PEEK : 0);
-        if (n == 0 || (n < 0 && !retryable())) return false;
+        if (!tcp_alive(n)) return false;
         if (n == 1) {
-            if (g->peer || b < 1 || b > 4) return false;
+            if (g->peer || b < 1 || b > 4) {
+                session_end(END_ROLE);
+                return false;
+            }
             g->peer = b;
         }
     }
@@ -152,11 +163,14 @@ static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason)
     watch->checked = now;
     int error = 0;
     socklen_t size = sizeof(error);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) return retryable();
-    if (error) return false;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) return tcp_alive(-1);
+    if (error) {
+        session_end(END_TCP_ERROR);
+        return false;
+    }
     uint8_t byte;
     int n = recv(fd, &byte, 1, MSG_PEEK);
-    return n > 0 || (n < 0 && retryable());
+    return tcp_alive(n);
 }
 
 bool transfer(int fd)
@@ -220,7 +234,7 @@ bool transfer(int fd)
         bool blocked = false;
         if (sent < tx_size) {
             int n = send(fd, tx + sent, tx_size - sent, 0);
-            if (n == 0 || (n < 0 && !retryable())) break;
+            if (!tcp_alive(n)) break;
             if (n > 0) {
                 bytes += n;
                 sent += n;
@@ -237,7 +251,7 @@ bool transfer(int fd)
         if (!healthy(&to_tcp, fd, blocked, END_TCP_STALL)) break;
         if (!draining && got == rx_size) {
             int n = recv(fd, rx, sizeof(rx), 0);
-            if (n == 0 || (n < 0 && !retryable())) break;
+            if (!tcp_alive(n)) break;
             if (n > 0) {
                 rx_size = n;
                 diag_add(TCP_RX, n);

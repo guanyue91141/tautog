@@ -1843,6 +1843,21 @@ mod tests {
 
     #[test]
     fn encrypted_mux_socks5_and_terminal_roundtrip() {
+        proxy_roundtrip(4 * 1024 * 1024 + 17, true);
+    }
+
+    #[test]
+    fn proxy_drains_over_buffered_tcp() {
+        proxy_roundtrip(512 * 1024 + 1, false);
+    }
+
+    #[test]
+    #[ignore = "extended 100 MiB loopback transfer in each direction"]
+    fn large_proxy_transfer() {
+        proxy_roundtrip(100 * 1024 * 1024, true);
+    }
+
+    fn proxy_roundtrip(size: usize, nodelay: bool) {
         // Local target echo/http server
         let target_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let target_addr = target_listener.local_addr().unwrap();
@@ -1867,6 +1882,7 @@ mod tests {
         let (srv_term_tx, srv_term_rx) = mpsc::channel::<Vec<u8>>();
         let server_thread = thread::spawn(move || {
             let (mut s, _) = bt_listener.accept().unwrap();
+            s.set_nodelay(nodelay).unwrap();
             let (key, mode) = handshake(&mut s, *b"135790", true, true).unwrap();
             let SessionMode::Mux { allow_proxy: true } = mode else {
                 panic!("expected mux with proxy");
@@ -1899,6 +1915,7 @@ mod tests {
         });
 
         let mut c = TcpStream::connect(bt_addr).unwrap();
+        c.set_nodelay(nodelay).unwrap();
         let (c_key, c_mode) = handshake(&mut c, *b"135790", false, true).unwrap();
         let SessionMode::Mux { allow_proxy: true } = c_mode else {
             panic!("expected client mux with proxy");
@@ -1941,9 +1958,19 @@ mod tests {
         app.read_exact(&mut rep).unwrap();
         assert_eq!(&rep[..3], &[0x05, 0x00, 0x00]);
 
-        let payload: Vec<u8> = (0..80_000).map(|i| (i % 251) as u8).collect();
-        app.write_all(&payload).unwrap();
+        app.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        app.write_all(&payload[..size / 2]).unwrap();
+        assert!(c_term_sender.send_term(b"mid-transfer"));
+        assert_eq!(
+            srv_term_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"mid-transfer"
+        );
+        app.write_all(&payload[size / 2..]).unwrap();
         app.shutdown(std::net::Shutdown::Write).unwrap();
+        // The echo target waits for EOF. Queued upload bytes must drain before it replies.
+        app.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let mut echoed = Vec::new();
         app.read_to_end(&mut echoed).unwrap();
         assert_eq!(echoed.len(), payload.len());

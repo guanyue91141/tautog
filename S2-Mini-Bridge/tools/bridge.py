@@ -20,7 +20,7 @@ import uuid
 if os.name == "posix":
     import fcntl
 
-FIRMWARE = b"0.3.4"
+FIRMWARE = b"0.3.5"
 GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
 P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
 HEADER = struct.Struct("<4sI32s")
@@ -194,10 +194,18 @@ class Device:
     def command(self, command, role=0):
         self.request(0x41, command, value=role, length=32)
 
-    def state(self):
+    def _session_status(self):
         data = self.request(0xc1, 0x37, length=34)
+        if len(data) != 34:
+            raise OSError("Short session status")
+        if data[32] > 7 or data[33] > 11:
+            raise OSError(f"Invalid session status: phase={data[32]} last_reason={data[33]}")
+        return data
+
+    def state(self):
+        data = self._session_status()
         if data[:32] != self._owner or data[32] not in (2, 3, 4, 5):
-            raise OSError("USB session ended")
+            raise OSError(f"USB session ended: phase={data[32]} last_reason={data[33]}")
         return data[32]
 
     def claim(self, generation, initiator=True):
@@ -285,14 +293,12 @@ class Device:
     def wait_peer_close(self, timeout=3.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            data = self.request(0xc1, 0x37, length=34)
-            if len(data) != 34:
-                raise OSError("Short session status")
+            data = self._session_status()
             phase, reason = data[32:]
             if phase in (0, 1, 6) and reason == 5:
                 return
             if phase != 5 or data[:32] != self._owner:
-                raise OSError("Unexpected session change during close")
+                raise OSError(f"Unexpected session change during close: phase={phase} last_reason={reason}")
             time.sleep(0.05)
         raise TimeoutError("Peer did not close after acknowledgement")
 

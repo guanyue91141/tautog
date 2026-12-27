@@ -147,6 +147,58 @@ pub struct Scan {
 
 const FIRMWARE: &str = env!("TAUTOG_FIRMWARE");
 
+// Same order as S2-Mini-Bridge/src/bridge.h. STATE and DIAG retain the
+// previous reason across generations, even while the next one is active.
+fn end_reason(code: u32) -> io::Result<&'static str> {
+    match code {
+        0 => Ok("无结束记录"),
+        1 => Ok("主机释放"),
+        2 => Ok("主机中止"),
+        3 => Ok("板卡心跳过期"),
+        4 => Ok("USB 软复位"),
+        5 => Ok("板间 TCP 结束"),
+        6 => Ok("两端角色冲突，请分别选择客户端与服务端"),
+        7 => Ok("USB 断开或挂起"),
+        8 => Ok("关闭时排空超时"),
+        9 => Ok("USB IN 写入停滞 15 秒"),
+        10 => Ok("板间 TCP 写入停滞 15 秒"),
+        11 => Ok("板间 TCP 套接字错误"),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("无效固件结束原因 {code}"),
+        )),
+    }
+}
+
+fn check_state(phase: u8, reason: u8, same_owner: bool) -> io::Result<()> {
+    use io::ErrorKind::{ConnectionAborted, InvalidData, InvalidInput, TimedOut};
+    let label = end_reason(reason.into())?;
+    if phase > 7 {
+        return Err(io::Error::new(InvalidData, format!("无效固件阶段 {phase}")));
+    }
+    if !same_owner && phase != 0 {
+        return Err(io::Error::new(
+            ConnectionAborted,
+            format!("无线链路已换代 · 板卡最近结束原因 {reason}（{label}）"),
+        ));
+    }
+    match phase {
+        2..=5 => Ok(()),
+        7 => Err(io::Error::new(ConnectionAborted, "无线链路正在排空")),
+        _ => {
+            let kind = match reason {
+                3 | 8..=10 => TimedOut,
+                6 => InvalidInput,
+                _ => ConnectionAborted,
+            };
+            Err(io::Error::new(
+                kind,
+                format!("无线链路已断开 · 原因 {reason}（{label}）"),
+            ))
+        }
+    }
+}
+
 fn read_diagnostics(dev: &dyn Usb) -> io::Result<[u8; 64]> {
     let mut data = [0; 64];
     dev.control_exact(0x34, 0, &mut data)?;
@@ -165,7 +217,7 @@ fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
     let data = read_diagnostics(dev)?;
     let count = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     Ok(format!(
-        "固件 {FIRMWARE} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，DMA 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，原因 {}，STA RSSI {}，会话 {}",
+        "固件 {FIRMWARE} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，DMA 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，最近结束原因 {}（{}），STA RSSI {}，会话 {}",
         count(16),
         count(20),
         count(24),
@@ -176,6 +228,7 @@ fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
         count(44),
         count(48),
         count(52),
+        end_reason(count(52))?,
         count(56) as i32,
         count(60)
     ))
@@ -281,22 +334,7 @@ impl Lease {
         // Stop may be waiting for this same guard. Never renew after a
         // cancelled state query, even if it returned the previous ACTIVE.
         self.check()?;
-        if status[..32] != self.token && status[32] != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "无线链路已换代",
-            ));
-        }
-        if !(2..=5).contains(&status[32]) {
-            return Err(match status[33] {
-                6 => io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "两端角色冲突，请分别选择客户端与服务端",
-                ),
-                3 => io::Error::new(io::ErrorKind::TimedOut, "板卡心跳过期"),
-                _ => io::Error::new(io::ErrorKind::ConnectionAborted, "无线链路已断开"),
-            });
-        }
+        check_state(status[32], status[33], status[..32] == self.token)?;
         if renew {
             self.command(0x32, 0)?;
         }
@@ -1128,6 +1166,42 @@ pub mod tests {
         );
     }
     #[test]
+    fn state_reports_specific_causes_without_reusing_a_previous_failure() {
+        for (code, label) in [
+            (3, "心跳"),
+            (5, "TCP 结束"),
+            (6, "角色冲突"),
+            (7, "挂起"),
+            (8, "排空"),
+            (9, "USB IN"),
+            (10, "TCP 写入"),
+            (11, "套接字错误"),
+        ] {
+            for (phase, owner) in [(6, true), (0, false)] {
+                let err = check_state(phase, code, owner).unwrap_err();
+                assert!(err.to_string().contains(&format!("原因 {code}（")));
+                assert!(err.to_string().contains(label));
+                assert_eq!(
+                    err.kind() == io::ErrorKind::TimedOut,
+                    matches!(code, 3 | 8..=10)
+                );
+            }
+            check_state(5, code, true).unwrap();
+        }
+        let changed = check_state(1, 6, false).unwrap_err();
+        assert_eq!(changed.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(changed.to_string().contains("最近结束原因 6"));
+        assert_eq!(
+            check_state(5, 255, true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            check_state(8, 0, true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn diagnostics_decode_little_endian_and_reject_bad_versions() {
         struct Diagnostic([u8; 64]);
         impl Usb for Diagnostic {
@@ -1145,7 +1219,7 @@ pub mod tests {
         }
         let mut data = [0; 64];
         assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let version = b"0.3.4"; // DIAG from the shipping S2 pair, independent of Cargo.
+        let version = b"0.3.5"; // DIAG from the shipping S2 pair, independent of Cargo.
         data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
         data[20] = 3;

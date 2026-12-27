@@ -40,6 +40,8 @@ const WINDOW_STEP: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+// Applies to pending work only. An idle TCP read has no deadline.
+const STREAM_STALL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct Stats {
@@ -192,20 +194,6 @@ impl MuxSender {
         }
     }
 
-    pub fn send_high(&self, frame: Vec<u8>) -> bool {
-        let (lock, cv) = &*self.inner;
-        let mut q = lock.lock().unwrap();
-        while !q.closed && q.finishing.is_none() && q.high.len() >= HIGH_LIMIT {
-            q = cv.wait(q).unwrap();
-        }
-        if q.closed || q.finishing.is_some() {
-            return false;
-        }
-        q.high.push_back(frame);
-        cv.notify_all();
-        true
-    }
-
     // Each direction has its own byte window. Credit returns bypass the
     // data queue so two saturated producers cannot block one another.
     pub fn consumed(&self, bytes: usize) -> bool {
@@ -304,30 +292,54 @@ impl MuxSender {
         self.send_terminal(data, None).unwrap()
     }
 
-    pub fn send_proxy_data(&self, id: StreamId, data: &[u8]) -> bool {
+    // EOF stays behind DATA. A concurrent close wakes blocked producers and
+    // prevents them from recreating an already discarded stream queue.
+    fn enqueue_stream(
+        &self,
+        id: StreamId,
+        stream: &StreamHandle,
+        kind: u8,
+        data: &[u8],
+        stall: Duration,
+    ) -> io::Result<()> {
         let mut frame = Vec::with_capacity(PROXY_HEADER + data.len());
-        frame.push(FRAME_PROXY_DATA);
+        frame.push(kind);
         frame.extend_from_slice(&id.to_be_bytes());
         frame.extend_from_slice(data);
         let (lock, cv) = &*self.inner;
-        let mut q = lock.lock().unwrap();
-        while !q.closed
-            && q.finishing.is_none()
-            && q.low.values().map(VecDeque::len).sum::<usize>() >= LOW_LIMIT
-        {
-            q = cv.wait(q).unwrap();
+        let high = !matches!(kind, FRAME_PROXY_DATA | FRAME_PROXY_EOF);
+        let (mut q, wait) = cv
+            .wait_timeout_while(lock.lock().unwrap(), stall, |q| {
+                !stream.is_closed()
+                    && !q.closed
+                    && q.finishing.is_none()
+                    && if high {
+                        q.high.len() >= HIGH_LIMIT
+                    } else {
+                        q.low.values().map(VecDeque::len).sum::<usize>() >= LOW_LIMIT
+                    }
+            })
+            .unwrap();
+        if stream.is_closed() || q.closed || q.finishing.is_some() {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if q.closed || q.finishing.is_some() {
-            return false;
+        if wait.timed_out() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "等待代理发送队列超时",
+            ));
         }
-        let entry = q.low.entry(id).or_default();
-        let was_empty = entry.is_empty();
-        entry.push_back(frame);
-        if was_empty {
-            q.order.push_back(id);
+        if high {
+            q.high.push_back(frame);
+        } else {
+            let entry = q.low.entry(id).or_default();
+            entry.push_back(frame);
+            if entry.len() == 1 {
+                q.order.push_back(id);
+            }
         }
         cv.notify_all();
-        true
+        Ok(())
     }
 
     // The mux reader cannot wait for space that only the peer's reader
@@ -338,7 +350,13 @@ impl MuxSender {
         if q.closed || q.finishing.is_some() {
             return Ok(());
         }
-        if q.high.len() >= 2 * HIGH_LIMIT {
+        // Even a full reply queue must leave room to release all live streams.
+        let reserve = if kind == FRAME_PROXY_CLOSE {
+            MAX_STREAMS
+        } else {
+            0
+        };
+        if q.high.len() >= 2 * HIGH_LIMIT + reserve {
             return Err(io::Error::other("代理控制回复队列已满"));
         }
         let mut frame = vec![kind];
@@ -347,63 +365,6 @@ impl MuxSender {
         q.high.push_back(frame);
         cv.notify_all();
         Ok(())
-    }
-
-    pub fn send_ctrl(&self, kind: u8, id: StreamId) -> bool {
-        let mut frame = Vec::with_capacity(PROXY_HEADER);
-        frame.push(kind);
-        frame.extend_from_slice(&id.to_be_bytes());
-        self.send_high(frame)
-    }
-
-    /// Queue EOF behind pending data frames for the same stream so clean half-close never truncates data.
-    pub fn send_eof(&self, id: StreamId) -> bool {
-        let mut frame = Vec::with_capacity(PROXY_HEADER);
-        frame.push(FRAME_PROXY_EOF);
-        frame.extend_from_slice(&id.to_be_bytes());
-        let (lock, cv) = &*self.inner;
-        let mut q = lock.lock().unwrap();
-        while !q.closed
-            && q.finishing.is_none()
-            && q.low.values().map(VecDeque::len).sum::<usize>() >= LOW_LIMIT
-        {
-            q = cv.wait(q).unwrap();
-        }
-        if q.closed || q.finishing.is_some() {
-            return false;
-        }
-        let entry = q.low.entry(id).or_default();
-        let was_empty = entry.is_empty();
-        entry.push_back(frame);
-        if was_empty {
-            q.order.push_back(id);
-        }
-        cv.notify_all();
-        true
-    }
-
-    pub fn send_err(&self, id: StreamId, rep: u8) -> bool {
-        let mut frame = Vec::with_capacity(PROXY_HEADER + 1);
-        frame.push(FRAME_PROXY_ERR);
-        frame.extend_from_slice(&id.to_be_bytes());
-        frame.push(rep);
-        self.send_high(frame)
-    }
-
-    pub fn send_ok(&self, id: StreamId, bound: &[u8]) -> bool {
-        let mut frame = Vec::with_capacity(PROXY_HEADER + bound.len());
-        frame.push(FRAME_PROXY_OK);
-        frame.extend_from_slice(&id.to_be_bytes());
-        frame.extend_from_slice(bound);
-        self.send_high(frame)
-    }
-
-    pub fn send_window(&self, id: StreamId, credit: u32) -> bool {
-        let mut frame = Vec::with_capacity(PROXY_HEADER + 4);
-        frame.push(FRAME_PROXY_WINDOW);
-        frame.extend_from_slice(&id.to_be_bytes());
-        frame.extend_from_slice(&credit.to_be_bytes());
-        self.send_high(frame)
     }
 
     pub fn drop_stream(&self, id: StreamId) {
@@ -681,18 +642,23 @@ impl StreamHandle {
         cv.notify_all();
     }
 
-    fn take_credit(&self, want: usize) -> Option<usize> {
+    fn take_credit(&self, want: usize, stall: Duration) -> io::Result<usize> {
         let (lock, cv) = &self.window;
-        let mut w = lock.lock().unwrap();
-        while w.credit == 0 && !w.closed {
-            w = cv.wait(w).unwrap();
-        }
+        let (mut w, wait) = cv
+            .wait_timeout_while(lock.lock().unwrap(), stall, |w| w.credit == 0 && !w.closed)
+            .unwrap();
         if w.closed {
-            return None;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if wait.timed_out() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "等待对端归还代理窗口超时",
+            ));
         }
         let grant = want.min(w.credit);
         w.credit -= grant;
-        Some(grant)
+        Ok(grant)
     }
 
     fn attach_tcp(&self, tcp: TcpStream) -> Option<(Arc<Inbox>, Arc<TcpStream>)> {
@@ -732,6 +698,7 @@ pub struct ProxyHub {
     allow_proxy: bool,
     server: bool,
     proxy_chunk: usize,
+    stall: Duration,
     open_order: Arc<Mutex<()>>,
 }
 
@@ -758,6 +725,7 @@ impl ProxyHub {
             allow_proxy,
             server,
             proxy_chunk,
+            stall: STREAM_STALL,
             open_order: Arc::default(),
         }
     }
@@ -805,16 +773,40 @@ impl ProxyHub {
         self.remove_stream(id, notify_peer, true);
     }
 
-    fn remove_stream(&self, id: StreamId, notify_peer: bool, drop_queued: bool) {
+    fn remove_stream(&self, id: StreamId, notify_peer: bool, drop_queued: bool) -> bool {
         let removed = self.inner.lock().unwrap().streams.remove(&id);
         if let Some(s) = removed {
+            s.close_local();
             if drop_queued {
                 self.sender.drop_stream(id);
             }
-            if notify_peer {
-                self.sender.send_ctrl(FRAME_PROXY_CLOSE, id);
+            if notify_peer && let Err(e) = self.sender.reply(FRAME_PROXY_CLOSE, id, None) {
+                eprintln!("代理流 #{id} 关闭通知失败：{e}");
             }
-            s.close_local();
+            return true;
+        }
+        false
+    }
+
+    fn fail_stream(&self, id: StreamId, action: &str, error: io::Error) {
+        if self.remove_stream(id, true, true) {
+            {
+                let q = self.sender.inner.0.lock().unwrap();
+                if q.closed || q.finishing.is_some() {
+                    return;
+                }
+            }
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                eprintln!(
+                    "代理流 #{id} {action}停滞 {} 秒，已单独关闭：{error}",
+                    self.stall.as_secs()
+                );
+            } else {
+                eprintln!("代理流 #{id} {action}失败，已单独关闭：{error}");
+            }
         }
     }
 
@@ -831,8 +823,8 @@ impl ProxyHub {
             let _ = handle.join();
         }
         for (id, s) in drained {
-            self.sender.drop_stream(id);
             s.close_local();
+            self.sender.drop_stream(id);
         }
     }
 
@@ -897,7 +889,9 @@ impl ProxyHub {
                 }
             }
             FRAME_PROXY_CLOSE if body.is_empty() => {
-                self.remove_and_close(id, false);
+                if self.remove_stream(id, false, true) {
+                    eprintln!("代理流 #{id} 对端已单独关闭此连接");
+                }
             }
             FRAME_PROXY_WINDOW if body.len() == 4 => {
                 let credit = u32::from_be_bytes(body.try_into().unwrap()) as usize;
@@ -932,8 +926,14 @@ impl ProxyHub {
             let tcp = match result {
                 Ok(t) => t,
                 Err(rep) => {
-                    hub.sender.send_err(id, rep);
-                    hub.remove_and_close(id, false);
+                    if let Err(e) =
+                        hub.sender
+                            .enqueue_stream(id, &handle, FRAME_PROXY_ERR, &[rep], hub.stall)
+                    {
+                        hub.fail_stream(id, "发送连接失败回复", e);
+                    } else {
+                        hub.remove_and_close(id, false);
+                    }
                     return;
                 }
             };
@@ -949,12 +949,14 @@ impl ProxyHub {
                 .unwrap_or_else(|_| vec![1, 0, 0, 0, 0, 0, 0]);
             // Attach channel before sending OK so immediate client DATA frames are never dropped.
             let Some((out_rx, shared_tcp)) = handle.attach_tcp(tcp) else {
-                hub.sender.send_err(id, 0x01);
                 hub.remove_and_close(id, false);
                 return;
             };
-            if !hub.sender.send_ok(id, &bound) {
-                hub.remove_and_close(id, false);
+            if let Err(e) =
+                hub.sender
+                    .enqueue_stream(id, &handle, FRAME_PROXY_OK, &bound, hub.stall)
+            {
+                hub.fail_stream(id, "发送连接确认", e);
                 return;
             }
             eprintln!("代理连接 #{id}  {}", target.display());
@@ -970,77 +972,106 @@ impl ProxyHub {
         out_rx: Arc<Inbox>,
         shared_tcp: Arc<TcpStream>,
     ) {
-        let hub_w = self.clone();
-        let h_w = handle.clone();
-        let writer_tcp = shared_tcp.clone();
+        if let Err(e) = shared_tcp.set_write_timeout(Some(self.stall)) {
+            self.fail_stream(id, "设置 TCP 写超时", e);
+            return;
+        }
+        let hub = self.clone();
+        let writer = shared_tcp.clone();
+        let stream = handle.clone();
         thread::spawn(move || {
-            let mut consumed = 0usize;
-            loop {
-                match out_rx.recv() {
-                    OutMsg::Data(data) => {
-                        if (&*writer_tcp).write_all(&data).is_err() {
-                            hub_w.remove_and_close(id, true);
-                            return;
-                        }
-                        consumed += data.len();
-                        if consumed >= WINDOW_STEP {
-                            if !hub_w.sender.send_window(id, consumed as u32) {
-                                hub_w.remove_and_close(id, false);
-                                return;
-                            }
-                            consumed = 0;
-                        }
-                    }
-                    OutMsg::Eof => {
-                        let _ = writer_tcp.shutdown(Shutdown::Write);
-                        if h_w.mark_eof(EOF_REMOTE_WRITE) {
-                            // Keep already-queued outbound DATA/EOF frames for clean half-close drain.
-                            hub_w.remove_stream(id, false, false);
-                        }
-                        break;
-                    }
-                    OutMsg::Close => break,
-                }
+            if let Err(e) = hub.write_stream(id, &stream, &out_rx, &writer) {
+                hub.fail_stream(id, "接收转发", e);
             }
         });
+        let hub = self.clone();
+        thread::spawn(move || {
+            if let Err(e) = hub.read_stream(id, &handle, &shared_tcp) {
+                hub.fail_stream(id, "发送转发", e);
+            }
+        });
+    }
 
-        let hub_r = self.clone();
-        let chunk = self.proxy_chunk;
-        let reader_tcp = shared_tcp;
-        thread::spawn(move || {
-            let mut buf = vec![0u8; chunk];
-            while let Some(allow) = handle.take_credit(chunk) {
-                match (&*reader_tcp).read(&mut buf[..allow]) {
-                    Ok(0) => {
-                        handle.add_credit(allow);
-                        let _ = hub_r.sender.send_eof(id);
-                        if handle.mark_eof(EOF_LOCAL_READ) {
-                            // Keep already-queued outbound DATA/EOF frames for clean half-close drain.
-                            hub_r.remove_stream(id, false, false);
+    fn write_stream(
+        &self,
+        id: StreamId,
+        stream: &StreamHandle,
+        inbox: &Inbox,
+        mut tcp: &TcpStream,
+    ) -> io::Result<()> {
+        let mut consumed = 0usize;
+        let mut last = Instant::now();
+        loop {
+            match inbox.recv() {
+                OutMsg::Data(data) => {
+                    let mut remaining = &data[..];
+                    while !remaining.is_empty() {
+                        // Each successful short write starts a fresh socket timeout.
+                        let n = match tcp.write(remaining) {
+                            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            other => other?,
+                        };
+                        remaining = &remaining[n..];
+                        consumed += n;
+                        // On slow links report progress even below the batch size.
+                        if consumed >= WINDOW_STEP || last.elapsed() >= Duration::from_secs(1) {
+                            self.sender.enqueue_stream(
+                                id,
+                                stream,
+                                FRAME_PROXY_WINDOW,
+                                &(consumed as u32).to_be_bytes(),
+                                self.stall,
+                            )?;
+                            consumed = 0;
+                            last = Instant::now();
                         }
-                        break;
-                    }
-                    Ok(n) => {
-                        if n < allow {
-                            handle.add_credit(allow - n);
-                        }
-                        if !hub_r.sender.send_proxy_data(id, &buf[..n]) {
-                            hub_r.remove_and_close(id, false);
-                            break;
-                        }
-                        hub_r.stats.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        handle.add_credit(allow);
-                        continue;
-                    }
-                    Err(_) => {
-                        hub_r.remove_and_close(id, true);
-                        break;
                     }
                 }
+                OutMsg::Eof => {
+                    let _ = tcp.shutdown(Shutdown::Write);
+                    if stream.mark_eof(EOF_REMOTE_WRITE) {
+                        self.remove_stream(id, false, false);
+                    }
+                    return Ok(());
+                }
+                OutMsg::Close => return Ok(()),
             }
-        });
+        }
+    }
+
+    fn read_stream(
+        &self,
+        id: StreamId,
+        stream: &StreamHandle,
+        mut tcp: &TcpStream,
+    ) -> io::Result<()> {
+        let mut buf = vec![0u8; self.proxy_chunk];
+        loop {
+            let allow = stream.take_credit(buf.len(), self.stall)?;
+            let n = match tcp.read(&mut buf[..allow]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    stream.add_credit(allow);
+                    continue;
+                }
+                other => other?,
+            };
+            if n < allow {
+                stream.add_credit(allow - n);
+            }
+            if n == 0 {
+                self.sender
+                    .enqueue_stream(id, stream, FRAME_PROXY_EOF, &[], self.stall)?;
+                if stream.mark_eof(EOF_LOCAL_READ) {
+                    // Preserve queued data and EOF until the mux has sent them.
+                    self.remove_stream(id, false, false);
+                }
+                return Ok(());
+            }
+            self.sender
+                .enqueue_stream(id, stream, FRAME_PROXY_DATA, &buf[..n], self.stall)?;
+            self.stats.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn serve_socks_listener(self, listener: TcpListener) -> io::Result<()> {
@@ -1182,17 +1213,18 @@ impl ProxyHub {
             return;
         };
         let mut client = &*shared_tcp;
-        let mut open_frame = Vec::with_capacity(PROXY_HEADER + addr_body.len());
-        open_frame.push(FRAME_PROXY_OPEN);
-        open_frame.extend_from_slice(&id.to_be_bytes());
-        open_frame.extend_from_slice(&addr_body);
-        if !self.sender.send_high(open_frame) {
-            self.remove_and_close(id, false);
+        let opened =
+            self.sender
+                .enqueue_stream(id, &handle, FRAME_PROXY_OPEN, &addr_body, self.stall);
+        drop(order);
+        if let Err(e) = opened {
             let _ = socks_reply(&mut client, 0x01, &[1, 0, 0, 0, 0, 0, 0]);
+            if self.remove_stream(id, false, true) && e.kind() == io::ErrorKind::TimedOut {
+                eprintln!("代理流 #{id} 连接请求排队超时，已单独关闭");
+            }
             return;
         }
 
-        drop(order);
         // 4. Wait for remote dial result
         match open_rx.recv_timeout(OPEN_TIMEOUT) {
             Ok(OpenResult::Ok(bound)) => {
@@ -1200,8 +1232,10 @@ impl ProxyHub {
                     self.remove_and_close(id, true);
                     return;
                 }
-                let _ = client.set_read_timeout(None);
-                let _ = client.set_write_timeout(None);
+                if let Err(e) = client.set_read_timeout(None) {
+                    self.fail_stream(id, "设置 TCP 读取", e);
+                    return;
+                }
                 // Only now may the writer deliver queued bytes to the local application.
                 self.spawn_bridge_threads(id, handle, out_rx, shared_tcp);
             }
@@ -1336,6 +1370,136 @@ fn dial_target(target: &Target, handle: &StreamHandle) -> Result<TcpStream, u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_stream(hub: &ProxyHub, id: u64) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let stream = hub.register_server_stream(id).unwrap();
+        let (inbox, tcp) = stream.attach_tcp(tcp).unwrap();
+        hub.spawn_bridge_threads(id, stream, inbox, tcp);
+        peer
+    }
+
+    fn frames(sender: &MuxSender) -> mpsc::Receiver<Vec<u8>> {
+        let sender = sender.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Some(frame) = sender.recv_next() {
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn missing_credit_closes_only_the_stalled_stream_and_preserves_idle_tcp() {
+        let sender = MuxSender::new();
+        let mut hub = ProxyHub::new(sender.clone(), Arc::default(), true, true, 8);
+        hub.stall = Duration::from_millis(200);
+        let mut idle = local_stream(&hub, 1);
+        let mut stuck = local_stream(&hub, 2);
+        let rx = frames(&sender);
+        stuck.write_all(&[7; INITIAL_WINDOW]).unwrap();
+        let mut total = 0;
+        loop {
+            let f = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            assert_eq!(&f[1..9], &2u64.to_be_bytes());
+            if f[0] == FRAME_PROXY_CLOSE {
+                break;
+            }
+            assert_eq!(f[0], FRAME_PROXY_DATA);
+            total += f.len() - PROXY_HEADER;
+        }
+        assert_eq!(total, INITIAL_WINDOW);
+        assert!(hub.get(2).is_none());
+        assert_eq!(hub.stats.snapshot().2, 1);
+        assert!(sender.send_term(b"ok"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), b"\x01ok");
+        idle.write_all(b"active").unwrap();
+        let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(frame[0], FRAME_PROXY_DATA);
+        assert_eq!(&frame[1..9], &1u64.to_be_bytes());
+        assert_eq!(&frame[9..], b"active");
+        hub.close_all();
+        sender.close();
+    }
+
+    #[test]
+    fn tcp_peer_that_stops_reading_is_reaped_without_link_shutdown() {
+        let sender = MuxSender::new();
+        let mut hub = ProxyHub::new(sender.clone(), Arc::default(), true, true, 8);
+        hub.stall = Duration::from_millis(250);
+        let _peer = local_stream(&hub, 1);
+        let rx = frames(&sender);
+        let mut credit = INITIAL_WINDOW;
+        let mut sent = 0;
+        let mut payload = 1u64.to_be_bytes().to_vec();
+        payload.resize(ID_BYTES + hub.proxy_chunk, 42);
+        loop {
+            while credit > 0 {
+                let n = credit.min(hub.proxy_chunk);
+                hub.handle_frame(FRAME_PROXY_DATA, &payload[..ID_BYTES + n])
+                    .unwrap();
+                credit -= n;
+                sent += n;
+                assert!(sent <= 64 * 1024 * 1024);
+            }
+            let frame = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if frame[0] == FRAME_PROXY_CLOSE {
+                break;
+            }
+            assert_eq!(frame[0], FRAME_PROXY_WINDOW);
+            credit += u32::from_be_bytes(frame[9..].try_into().unwrap()) as usize;
+        }
+        assert!(sent > INITIAL_WINDOW);
+        assert_eq!(hub.stats.snapshot().2, 0);
+        assert!(hub.get(1).is_none());
+        assert!(sender.send_term(b"live"));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"\x01live"
+        );
+        hub.close_all();
+        sender.close();
+    }
+
+    #[test]
+    fn full_queues_have_deadlines_and_a_closed_stream_cannot_requeue() {
+        let sender = MuxSender::new();
+        let hub = ProxyHub::new(sender.clone(), Arc::default(), true, true, 8);
+        let stream = hub.register_server_stream(1).unwrap();
+        let queue = |kind| sender.enqueue_stream(1, &stream, kind, b"x", Duration::from_millis(20));
+        for _ in 0..LOW_LIMIT {
+            queue(FRAME_PROXY_DATA).unwrap();
+        }
+        for _ in 0..HIGH_LIMIT {
+            assert!(sender.send_term(b"a"));
+        }
+        for kind in [
+            FRAME_PROXY_DATA,
+            FRAME_PROXY_EOF,
+            FRAME_PROXY_WINDOW,
+            FRAME_PROXY_OPEN,
+            FRAME_PROXY_OK,
+            FRAME_PROXY_ERR,
+        ] {
+            assert_eq!(queue(kind).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        for _ in 0..HIGH_LIMIT {
+            sender.reply(FRAME_PROXY_ERR, 2, Some(1)).unwrap();
+        }
+        hub.remove_and_close(1, true);
+        assert_eq!(
+            queue(FRAME_PROXY_DATA).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let q = sender.inner.0.lock().unwrap();
+        assert!(q.low.is_empty() && q.order.is_empty());
+        assert_eq!(q.high.back().unwrap()[0], FRAME_PROXY_CLOSE);
+    }
 
     #[test]
     fn broken_pty_input_does_not_discard_shell_output() {
@@ -1631,9 +1795,12 @@ mod tests {
     #[test]
     fn priority_orders_high_before_low_and_round_robins() {
         let sender = MuxSender::new();
-        assert!(sender.send_proxy_data(1, b"a1"));
-        assert!(sender.send_proxy_data(1, b"a2"));
-        assert!(sender.send_proxy_data(2, b"b1"));
+        let stream = StreamHandle::new(Arc::default(), None);
+        for (id, bytes) in [(1, b"a1"), (1, b"a2"), (2, b"b1")] {
+            sender
+                .enqueue_stream(id, &stream, FRAME_PROXY_DATA, bytes, STREAM_STALL)
+                .unwrap();
+        }
         assert!(sender.send_term(b"key"));
         assert_eq!(sender.recv_next().unwrap(), b"\x01key");
         assert_eq!(sender.recv_next().unwrap(), b"\x05\0\0\0\0\0\0\0\x01a1");

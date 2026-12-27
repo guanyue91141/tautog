@@ -312,12 +312,20 @@ impl Session {
         let (msg, rx) = mpsc::sync_channel(128);
         let tx = Input::default();
         let input = child.stdin.take().unwrap();
-        if !cfg.server {
-            tx.1.lock().unwrap().journal().start(
-                if cfg.wireless { "S2" } else { "蓝牙" },
-                if cfg.wireless { &cfg.board } else { &cfg.mac },
-            );
-        }
+        // Only the client routes terminal bytes to Console::display. The
+        // server journal receives system diagnostics only.
+        let medium = if cfg.wireless { "S2" } else { "蓝牙" };
+        let role = if cfg.server { "服务端" } else { "客户端" };
+        tx.1.lock().unwrap().journal().start(
+            &format!("{role} {medium}"),
+            if cfg.wireless {
+                &cfg.board
+            } else if cfg.server {
+                "本机"
+            } else {
+                &cfg.mac
+            },
+        );
         let keys = tx.clone();
         thread::spawn(move || keys.forward(input));
         let mut out = child.stdout.take().unwrap();
@@ -366,7 +374,9 @@ impl Session {
             }
         });
         let wake = ctx.clone();
+        let diagnostics = tx.clone();
         thread::spawn(move || {
+            let mut latest = None;
             for line in BufReader::new(err).split(b'\n').map_while(Result::ok) {
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
@@ -382,8 +392,10 @@ impl Session {
                     let Some(stats) = decode_object::<SessionStats>(json.as_bytes()) else {
                         continue;
                     };
+                    latest = Some((stats.total, stats.tx, stats.rx));
                     Msg::Stats(stats)
                 } else {
+                    diagnostics.1.lock().unwrap().journal().diagnostic(trimmed);
                     Msg::Log(trimmed.to_owned())
                 };
                 // Reserve reliable delivery for lifecycle events. Telemetry
@@ -394,6 +406,15 @@ impl Session {
                     break;
                 }
                 wake.request_repaint();
+            }
+            if let Some((total, tx, rx)) = latest
+                && total > 0
+            {
+                diagnostics.1.lock().unwrap().journal().record(
+                    "系统",
+                    "诊断",
+                    &format!("末次代理采样 · 累计连接 {total}，发 {tx} B，收 {rx} B"),
+                );
             }
         });
         Ok(Self {
@@ -439,6 +460,7 @@ impl Session {
                             .outcome
                             .take()
                             .unwrap_or_else(|| (End::Worker, format!("通信进程异常退出 {status}")));
+                        self.tx.1.lock().unwrap().journal().finish(&note);
                         items.push(Msg::Exit(reason, note));
                     }
                     break;

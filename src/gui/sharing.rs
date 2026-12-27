@@ -257,12 +257,10 @@ impl App {
         }
     }
     pub(super) fn share_bar(&mut self, ui: &mut Ui, inner: &mut Rect) {
-        if self.cfg.server {
-            return;
-        }
+        let server = self.cfg.server;
         let input = self.job.as_ref().map(|j| j.tx.clone());
         let mut guard = input.as_ref().map(|i| i.1.lock().unwrap());
-        let draft = self.active && guard.as_ref().is_some_and(|c| c.supported());
+        let draft = !server && self.active && guard.as_ref().is_some_and(|c| c.supported());
         let mut area = *inner;
         area.min.y = area.max.y - if draft { 68. } else { 30. };
         inner.max.y = area.min.y - 5.;
@@ -289,11 +287,19 @@ impl App {
                         } else {
                             "暂停记录"
                         })
-                        .on_hover_text("记录可见命令及屏幕文本，暂停期间不补录")
+                        .on_hover_text(if server {
+                            "记录连接和系统诊断，暂停期间不补录"
+                        } else {
+                            "记录可见命令、屏幕文本及系统诊断，暂停期间不补录"
+                        })
                         .clicked()
                     {
                         j.toggle()
                     }
+                }
+                if server {
+                    ui.label("服务端仅记录系统事件");
+                    return;
                 }
                 if let Some(grants) = &s.grants {
                     remove = ui

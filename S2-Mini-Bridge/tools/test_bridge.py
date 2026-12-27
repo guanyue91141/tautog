@@ -120,14 +120,28 @@ class Protocol(unittest.TestCase):
 
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.4", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.5", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.4 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.3.5 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad
             with self.assertRaises(ValueError):
                 bridge.diagnostics(dev)
+
+    def test_failed_session_reports_last_reason(self):
+        dev = object.__new__(bridge.Device)
+        dev._owner = bytes(32)
+        dev.request = Mock(return_value=dev._owner + bytes([6, 11]))
+        with self.assertRaisesRegex(OSError, "phase=6 last_reason=11"):
+            dev.state()
+        dev.request.return_value = bytes(33)
+        with self.assertRaisesRegex(OSError, "Short session status"):
+            dev.state()
+        for status in (bytes([8, 0]), bytes([5, 12])):
+            dev.request.return_value = dev._owner + status
+            with self.assertRaisesRegex(OSError, "Invalid session status"):
+                dev.state()
 
     def test_version_mismatch_never_claims(self):
         dev = object.__new__(bridge.Device)
@@ -162,7 +176,8 @@ class Protocol(unittest.TestCase):
         dev.request = Mock(side_effect=[dev._owner + bytes([5, 5]), bytes(32) + bytes([0, 5])])
         dev.reply(b"ok")
         dev.write.assert_called_with(bridge.frame(b"DONE" + nonce))
-        for state in (dev._owner + bytes([0, 3]), bytes(33), bytes(32) + bytes([5, 5])):
+        for state in (dev._owner + bytes([0, 3]), bytes(33), bytes(32) + bytes([5, 5]),
+                      bytes(32) + bytes([0, 11])):
             dev.request = Mock(return_value=state)
             with self.assertRaises(OSError):
                 dev.wait_peer_close()
