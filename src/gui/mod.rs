@@ -10,6 +10,7 @@ mod instance;
 #[cfg(windows)]
 #[path = "instance_windows.rs"]
 mod instance;
+mod proxy_browser;
 mod session;
 mod sharing;
 pub(super) mod terminal;
@@ -57,16 +58,16 @@ fn code_input(ui: &mut Ui, code: &mut String, hint: &str) -> bool {
 fn label(ui: &mut Ui, s: impl Into<String>) {
     ui.label(RichText::new(s).size(13.).color(SUB));
 }
-fn button(ui: &mut Ui, text: &str, width: f32, primary: bool) -> bool {
+fn styled_button(text: &str, primary: bool) -> Button<'static> {
     let (fg, bg) = if primary { (WHITE, BLUE) } else { (INK, WHITE) };
-    ui.add_sized(
-        [width, 33.],
-        Button::new(RichText::new(text).size(14.).color(fg))
-            .fill(bg)
-            .stroke(Stroke::new(1_f32, if primary { BLUE } else { LINE }))
-            .corner_radius(7),
-    )
-    .clicked()
+    Button::new(RichText::new(text).size(14.).color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1_f32, if primary { BLUE } else { LINE }))
+        .corner_radius(7)
+}
+fn button(ui: &mut Ui, text: &str, width: f32, primary: bool) -> bool {
+    ui.add_sized([width, 33.], styled_button(text, primary))
+        .clicked()
 }
 fn bt_icon(p: &Painter, center: Pos2, scale: f32, color: Color32) {
     let points = [
@@ -861,6 +862,17 @@ impl App {
                 .size(13.),
         );
     }
+    fn browser_port(&self) -> Option<u16> {
+        let job = self.job.as_ref()?;
+        (!self.cfg.server
+            && !job.server
+            && job.id == self.supervisor.id
+            && self.cfg.proxy_enabled
+            && self.active
+            && self.proxy_ready == Some(true))
+        .then_some(self.cfg.proxy_port)
+    }
+
     fn side(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let width = ui.available_width();
@@ -1053,6 +1065,33 @@ impl App {
                 });
             }
         });
+        if !self.cfg.server {
+            let port = self.browser_port();
+            let hint = if !self.cfg.proxy_enabled {
+                "请先启用 SOCKS5 并连接终端"
+            } else if self.proxy_ready == Some(false) {
+                "服务端未允许网络代理"
+            } else {
+                "等待终端连接和代理协商完成"
+            };
+            let response = ui
+                .add_enabled(
+                    port.is_some(),
+                    styled_button("打开代理浏览器", false).min_size(vec2(width, 33.)),
+                )
+                .on_disabled_hover_text(hint)
+                .on_hover_text("使用当前 SOCKS5 代理打开独立的 Chromium 或 Chrome 窗口");
+            if response.clicked()
+                && let Some(port) = port
+            {
+                match proxy_browser::open(port) {
+                    Ok(()) => {
+                        self.note(format!("已启动代理浏览器 · SOCKS5 127.0.0.1:{port}"), false)
+                    }
+                    Err(e) => self.note(format!("代理浏览器启动失败：{e}"), true),
+                }
+            }
+        }
         if self.active {
             let st = &self.stats;
             ui.label(
@@ -1984,6 +2023,38 @@ mod tests {
         .unwrap();
         tx
     }
+    #[test]
+    fn browser_requires_this_clients_active_approved_proxy() {
+        let mut app = fake_client();
+        app.cfg.proxy_enabled = true;
+        app.cfg.proxy_port = 22080;
+        assert_eq!(app.browser_port(), None);
+        let tx = inject(&mut app, true);
+        let ctx = Context::default();
+        app.poll(&ctx);
+        assert_eq!(app.browser_port(), None);
+        for allowed in [false, true] {
+            tx.send(Msg::State(crate::lifecycle::Event {
+                id: app.supervisor.id,
+                phase: Phase::Active,
+                end: None,
+                proxy: Some(allowed),
+                message: "connected".into(),
+            }))
+            .unwrap();
+            app.poll(&ctx);
+            assert_eq!(app.browser_port(), allowed.then_some(22080));
+        }
+        app.cfg.server = true;
+        assert_eq!(app.browser_port(), None);
+        app.cfg.server = false;
+        app.cfg.proxy_enabled = false;
+        assert_eq!(app.browser_port(), None);
+        app.cfg.proxy_enabled = true;
+        app.start_stop(&ctx);
+        assert_eq!(app.browser_port(), None);
+    }
+
     #[test]
     fn lost_discovery_worker_reports_separately_after_session_start() {
         let mut app = fake_client();
