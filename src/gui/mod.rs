@@ -406,6 +406,8 @@ impl App {
                 .map(|e| {
                     if e.kind() == io::ErrorKind::ResourceBusy {
                         "板卡被占用"
+                    } else if e.kind() == io::ErrorKind::PermissionDenied {
+                        "USB 权限不足"
                     } else {
                         "USB 不可用"
                     }
@@ -1492,7 +1494,11 @@ impl App {
     fn can_switch_mode(&self) -> bool {
         // Keep ownership of the adapter task until it returns, including
         // time spent in the OS authorization prompt.
-        self.idle() && self.scan.is_none()
+        self.idle()
+            && self.scan.is_none()
+            && !(cfg!(target_os = "linux")
+                && self.usb_scan.is_some()
+                && self.refresh_mode == Refresh::Manual)
     }
     fn mode_switch(&mut self, ui: &mut Ui) {
         let next = Self::medium_selector(ui, self.cfg.wireless, self.can_switch_mode());
@@ -1908,6 +1914,27 @@ mod tests {
             .unwrap();
         app.poll(&ctx);
         assert!(app.can_switch_mode());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn manual_usb_authorization_keeps_ownership_until_result() {
+        let mut app = App::from_config(Config::default());
+        app.cfg.wireless = true;
+        let (tx, rx) = mpsc::channel();
+        app.usb_scan = Some(rx);
+        app.refresh_mode = Refresh::Background;
+        assert!(app.can_switch_mode());
+        app.refresh_mode = Refresh::Manual;
+        assert!(!app.can_switch_mode());
+        tx.send(Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "需要 USB 授权",
+        )))
+        .unwrap();
+        app.poll_usb(&Context::default());
+        assert!(app.can_switch_mode());
+        assert_eq!(app.info.local, "USB 权限不足");
     }
 
     #[test]

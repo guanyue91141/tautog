@@ -1,46 +1,14 @@
 use super::pipeline::{Action, Pipeline};
 use super::{READ_SIZE, ReadBlock, Usb};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io,
     mem::{offset_of, size_of},
     os::fd::AsRawFd,
-    path::Path,
     ptr,
     sync::{Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-
-pub(super) fn paths() -> io::Result<Vec<String>> {
-    let mut found = Vec::new();
-    let root = Path::new("/sys/bus/usb/devices");
-    if !root.exists() {
-        return Ok(found);
-    }
-    for entry in fs::read_dir(root)?.flatten() {
-        let base = entry.path();
-        let attr = |name: &str| {
-            fs::read_to_string(base.join(name))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        };
-        if attr("idVendor") != "03f0" || attr("idProduct") != "52b1" {
-            continue;
-        }
-        let interface = format!("{}:1.0", entry.file_name().to_string_lossy());
-        if attr(&format!("{interface}/bInterfaceClass")) != "07"
-            || attr(&format!("{interface}/bInterfaceSubClass")) != "00"
-            || attr(&format!("{interface}/bInterfaceProtocol")) != "00"
-        {
-            continue;
-        }
-        if let (Ok(bus), Ok(dev)) = (attr("busnum").parse::<u16>(), attr("devnum").parse::<u16>()) {
-            found.push(format!("/dev/bus/usb/{bus:03}/{dev:03}"));
-        }
-    }
-    Ok(found)
-}
 
 // linux/usbdevice_fs.h, _IOWR('U', nr, T). ioctl returns the actual byte count.
 #[repr(C)]
@@ -195,21 +163,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) fn open(path: &str) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::PermissionDenied {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("USB 权限不足，请为 {path} 配置 S2 的 udev 规则"),
-                    )
-                } else {
-                    err
-                }
-            })?;
+    pub(super) fn claim(file: File) -> io::Result<Self> {
         let dev = Self {
             pipeline: Mutex::default(),
             file,

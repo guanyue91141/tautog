@@ -11,6 +11,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+mod linux_access;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
@@ -103,20 +105,36 @@ fn open_for_session<T>(
 }
 
 fn devices(
-    connecting: bool,
+    target: Option<&str>,
+    manual: bool,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<impl Iterator<Item = io::Result<(Board, os::Device)>>> {
-    Ok(os::paths()?.into_iter().map(move |path| {
+    #[cfg(windows)]
+    let (paths, _) = (os::paths()?, manual);
+    #[cfg(target_os = "linux")]
+    let paths = linux_access::nodes(target)?;
+    let connecting = target.is_some();
+    Ok(paths.into_iter().map(move |path| {
+        #[cfg(windows)]
+        let open = || os::Device::open(&path);
+        #[cfg(target_os = "linux")]
+        let open = || os::Device::claim(path.open(manual, &check)?);
         let dev = if connecting {
             open_for_session(
-                || os::Device::open(&path),
+                open,
                 &check,
                 Duration::from_millis(2 * crate::lifecycle::CONTROL_MS as u64 + 250),
             )?
         } else {
-            os::Device::open(&path)?
+            open()?
         };
-        Ok((Board::status(&dev)?, dev))
+        check()?;
+        let board = Board::status(&dev)?;
+        #[cfg(target_os = "linux")]
+        if board.serial != path.serial {
+            return Err(io::Error::other("无线板卡序列号与 USB 描述符不符"));
+        }
+        Ok((board, dev))
     }))
 }
 
@@ -165,7 +183,7 @@ fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
 
 #[cfg(feature = "gui")]
 pub fn scan(manual: bool) -> io::Result<Scan> {
-    scan_devices(devices(false, || Ok(()))?, manual)
+    scan_devices(devices(None, manual, || Ok(()))?, manual)
 }
 
 #[cfg(feature = "gui")]
@@ -341,7 +359,7 @@ impl Link {
             "未找到选中的无线板卡，请检查 USB 连接",
         );
         check()?;
-        let mut candidates = devices(true, &check)?;
+        let mut candidates = devices(Some(&target), false, &check)?;
         loop {
             check()?;
             let Some(item) = candidates.next() else { break };
@@ -350,6 +368,10 @@ impl Link {
                     return Self::claim(Box::new(dev), board, secs, server, &check);
                 }
                 Ok(_) => {}
+                // Linux has already filtered by the sysfs serial. Surface an
+                // authorization failure instead of relaunching the listener.
+                #[cfg(target_os = "linux")]
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
                 // Enumeration errors have no verified serial. Do not turn
                 // another board's bad descriptor into a fatal target error.
                 Err(e) => error = io::Error::new(io::ErrorKind::WouldBlock, e),
