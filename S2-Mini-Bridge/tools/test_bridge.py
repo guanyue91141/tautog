@@ -220,6 +220,27 @@ class Protocol(unittest.TestCase):
         dev.release.assert_called_once_with(abort=True)
         dev.close.assert_called_once()
 
+    def test_keep_failure_owns_transfer_outcome(self):
+        for op in ("write", "read"):
+            dev = object.__new__(bridge.Device)
+            dev.fd, dev.usb, dev._owner = 1, None, bytes(32)
+            stop = Mock()
+            stop.wait.return_value = False
+            dev.command = Mock(side_effect=[OSError("control timeout"), None])
+
+            def interrupted(*args):
+                dev._renew(stop)
+                raise TimeoutError("bulk timeout")
+
+            dev._linux_bulk = Mock(side_effect=interrupted)
+            with self.assertRaisesRegex(OSError, "KEEP failed: control timeout"):
+                getattr(dev, op)(b"x" if op == "write" else 1)
+            with self.assertRaisesRegex(OSError, "KEEP failed"):
+                dev.write(b"next")
+            dev._linux_bulk.assert_called_once()
+            dev.release()
+            self.assertEqual([call[0][0] for call in dev.command.call_args_list], [0x32, 0x38])
+
     def test_sync_window_boundary(self):
         gen, nonce = bytes(range(16)), b"n" * 16
         marker = b"S3RX" + gen + nonce

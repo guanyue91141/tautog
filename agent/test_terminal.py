@@ -97,6 +97,57 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         await adapter.terminal_connect()
         self.assertEqual((await adapter.terminal_run("printf new"))["output"], "new")
 
+    async def test_failed_attempt_invalidates_early_and_late_connect(self):
+        for before_spawn in (True, False):
+            with self.subTest(before_spawn=before_spawn):
+                started, fail = asyncio.Event(), asyncio.Event()
+                spawn = asyncio.create_subprocess_exec
+
+                async def delayed(*args, **kwargs):
+                    if before_spawn:
+                        started.set()
+                        await fail.wait()
+                    return await spawn(*args, **kwargs)
+
+                async def fail_setup():
+                    started.set()
+                    await fail.wait()
+                    raise ConnectionError("setup failed")
+
+                self.calls.clear()
+                with patch("asyncio.create_subprocess_exec", delayed), patch.object(
+                        adapter.terminal, "wait_active", fail_setup):
+                    first = asyncio.create_task(adapter.terminal_connect())
+                    await asyncio.wait_for(started.wait(), 20)
+                    queued = asyncio.create_task(adapter.terminal_connect())
+                    await asyncio.sleep(0)
+                    fail.set()
+                    errors = await asyncio.gather(first, queued, return_exceptions=True)
+                self.assertEqual(self.calls, [("--terminal",)])
+                self.assertIn("setup failed", str(errors[0]))
+                self.assertIn("取消", str(errors[1]))
+                self.assertFalse(adapter.terminal.connected())
+
+    async def test_spawn_error_cancels_queued_connect(self):
+        started, fail = asyncio.Event(), asyncio.Event()
+
+        async def missing(*args, **kwargs):
+            started.set()
+            await fail.wait()
+            raise FileNotFoundError("missing client")
+
+        with patch("asyncio.create_subprocess_exec", side_effect=missing) as spawn:
+            first = asyncio.create_task(adapter.terminal_connect())
+            await asyncio.wait_for(started.wait(), 5)
+            queued = asyncio.create_task(adapter.terminal_connect())
+            await asyncio.sleep(0)
+            fail.set()
+            errors = await asyncio.gather(first, queued, return_exceptions=True)
+        spawn.assert_awaited_once()
+        self.assertIsInstance(errors[0], FileNotFoundError)
+        self.assertIn("取消", str(errors[1]))
+        self.assertFalse(adapter.terminal.connected())
+
     async def test_disconnect_during_process_creation(self):
         started = asyncio.Event()
         created = []
@@ -127,6 +178,9 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await adapter.terminal_run("printf ok"))["output"], "ok")
             with self.assertRaises(ValueError):
                 await adapter.terminal_run("first\nsecond")
+            for invalid in ("x" * 4001, "a\tb", "a\rb", "a\x7fb"):
+                with self.assertRaises(ValueError):
+                    await adapter.terminal_run(invalid)
             worker = adapter.terminal.worker
             self.assertFalse((await adapter.terminal_disconnect())["connected"])
             self.assertEqual(worker.returncode, 0)

@@ -121,6 +121,12 @@ impl Default for Screen {
     }
 }
 impl Screen {
+    pub fn copy_to(&self, ctx: &Context) {
+        let text = self.contents();
+        if !text.is_empty() {
+            ctx.copy_text(text);
+        }
+    }
     pub fn contents(&self) -> String {
         self.0.lock().unwrap().screen().contents()
     }
@@ -160,7 +166,7 @@ pub fn draw(
     focus: bool,
 ) -> Result<(), InputError> {
     let response = ui.interact(rect, ui.id().with("vt"), Sense::click());
-    if (response.clicked() || focus) && tx.is_some() {
+    if response.clicked() || focus {
         response.request_focus();
     }
     let delta = if response.hovered() {
@@ -227,9 +233,12 @@ pub fn draw(
             painter.hline(area.x_range(), area.bottom() - 1., Stroke::new(1_f32, fg));
         }
     }
-    if let Some(tx) = tx
-        && response.has_focus()
-    {
+    if response.has_focus() && ui.is_enabled() {
+        let events = ui.input(|i| i.events.clone());
+        if terminal_events(&events).any(|event| matches!(event, Event::Copy)) {
+            vt.copy_to(ui.ctx());
+        }
+        let Some(tx) = tx else { return Ok(()) };
         let (r, c) = cursor_pos;
         let cursor = Rect::from_min_size(pos(r, c.min(cols - 1)), vec2(2., h));
         if show_cursor {
@@ -254,12 +263,7 @@ pub fn draw(
         });
         let mut wrote = false;
         let mut failure = None;
-        let events = ui.input(|i| i.events.clone());
         for event in terminal_events(&events) {
-            if matches!(event, Event::Copy) {
-                ui.ctx().copy_text(vt.contents());
-                continue;
-            }
             let data = encode(event, app, bracket);
             if let Some(data) = data {
                 // Never submit a trailing Enter after a paste was refused.
@@ -409,6 +413,41 @@ mod tests {
             check(Key::Insert, Modifiers::SHIFT, b"a\rb", 0);
             check(Key::Delete, Modifiers::SHIFT, &[], 0);
         }
+    }
+    #[test]
+    fn readonly_screen_copies_without_sending_or_clearing_clipboard() {
+        let ctx = Context::default();
+        let screen = Screen::default();
+        let input = Input::default();
+        let frame = || {
+            ctx.run(
+                RawInput {
+                    events: vec![Event::Copy, Event::Text("ignored".into())],
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        draw(ui, ui.available_rect_before_wrap(), &screen, None, 14, true).unwrap();
+                    });
+                },
+            )
+        };
+        assert!(
+            !frame()
+                .platform_output
+                .commands
+                .iter()
+                .any(|e| matches!(e, output::OutputCommand::CopyText(_)))
+        );
+        screen.feed(b"history", &input).unwrap();
+        assert!(
+            frame()
+                .platform_output
+                .commands
+                .iter()
+                .any(|e| matches!(e,output::OutputCommand::CopyText(s) if s=="history"))
+        );
+        assert!(input.snapshot().is_empty());
     }
     #[test]
     fn control_and_ime() {

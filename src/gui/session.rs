@@ -55,15 +55,37 @@ impl Default for Config {
         }
     }
 }
+#[cfg(target_os = "linux")]
+fn linux_root(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    xdg.filter(|p| p.is_absolute())
+        .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(".config")))
+}
 fn config_file() -> Option<PathBuf> {
-    let root = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-    };
+    #[cfg(windows)]
+    let root = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    #[cfg(target_os = "linux")]
+    let root = linux_root(
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        env::var_os("HOME").map(PathBuf::from),
+    );
     root.map(|p| p.join("tautog").join("settings.json"))
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn config_root_never_depends_on_launch_directory() {
+    for path in [None, Some("".into()), Some("relative".into())] {
+        assert_eq!(
+            linux_root(path.clone(), Some("/home/user".into())),
+            Some("/home/user/.config".into())
+        );
+        assert_eq!(linux_root(path, Some(".".into())), None);
+    }
+    assert_eq!(
+        linux_root(Some("/configs".into()), None),
+        Some("/configs".into())
+    );
 }
 // Serde also accepts positional arrays for structs. These records require named fields.
 fn decode_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
@@ -73,7 +95,7 @@ fn decode_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     serde_json::from_slice(bytes).ok()
 }
 fn valid_code(code: &str) -> bool {
-    code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit())
+    crate::parse_pin(code.as_bytes()).is_ok()
 }
 impl Config {
     pub fn saved_code(&self) -> Option<&str> {
@@ -214,6 +236,7 @@ impl Config {
 
 pub enum Msg {
     InputError(super::input::InputError),
+    OutputError(String),
     Log(String),
     Stats(SessionStats),
     State(Event),
@@ -303,7 +326,8 @@ impl Session {
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        let _ = send.try_send(Msg::Log(format!("终端输出读取失败 {e}")));
+                        let _ = send.send(Msg::OutputError(format!("终端输出读取失败 {e}")));
+                        wake.request_repaint();
                         break;
                     }
                 }

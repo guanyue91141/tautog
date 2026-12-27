@@ -37,6 +37,14 @@ fn address(s: &str) -> Option<u64> {
     (bytes.next().is_none() && value != 0 && value != 0xffff_ffff_ffff).then_some(value)
 }
 
+fn parse_pin(bytes: &[u8]) -> io::Result<[u8; 6]> {
+    bytes
+        .try_into()
+        .ok()
+        .filter(|pin: &[u8; 6]| pin.iter().all(u8::is_ascii_digit))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "固定配对码必须为六位数字"))
+}
+
 fn number(s: &str, min: u8, max: u8) -> io::Result<u8> {
     s.parse()
         .ok()
@@ -121,12 +129,7 @@ fn run() -> io::Result<()> {
         let channel = number(ch, 1, 30)?;
         let mut pin = [0; 6];
         io::Read::read_exact(&mut io::stdin().lock(), &mut pin)?;
-        if !pin.iter().all(u8::is_ascii_digit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "必须设置六位固定配对码",
-            ));
-        }
+        let pin = parse_pin(&pin)?;
         transport::Transport::Bluetooth { peer, channel, pin }
     };
     let runtime = transport::SessionRuntime {

@@ -5,10 +5,7 @@ mod pipeline;
 use std::sync::{Mutex, OnceLock};
 use std::{
     io::{self, Read, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Once},
     thread,
     time::Duration,
 };
@@ -246,7 +243,7 @@ struct Lease {
     token: [u8; 32],
     control: Mutex<()>,
     end: OnceLock<EndReason>,
-    stopped: AtomicBool,
+    release: Once,
     timeout_ms: u32,
 }
 impl Lease {
@@ -294,11 +291,13 @@ impl Lease {
     }
     fn stop(&self) {
         let reason = self.end.get_or_init(|| EndReason::Closed);
-        if !self.stopped.swap(true, Ordering::AcqRel) {
+        // Publishing the outcome wakes I/O. All exit paths must also wait
+        // until the unique CLOSE/ABORT transfer has returned.
+        self.release.call_once(|| {
             self.dev.abort();
             let _guard = self.control.lock().unwrap();
             let _ = self.command(reason.command(), 0);
-        }
+        });
     }
     fn check(&self) -> io::Result<()> {
         match self.end.get() {
@@ -390,7 +389,7 @@ impl Link {
             token,
             control: Mutex::new(()),
             end: OnceLock::new(),
-            stopped: AtomicBool::new(false),
+            release: Once::new(),
             timeout_ms: u32::from(secs) * 1000,
         });
         lease.controlled(|| lease.command(0x31, if server { 2 } else { 1 }))?;
@@ -411,7 +410,7 @@ impl Link {
             loop {
                 thread::sleep(Duration::from_millis(750));
                 let Some(lease) = weak.upgrade() else { break };
-                if lease.stopped.load(Ordering::Acquire) {
+                if lease.end.get().is_some() {
                     break;
                 }
                 if lease.state(true).is_err() {
@@ -530,6 +529,7 @@ pub mod tests {
     use super::*;
     use std::sync::{
         Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     };
 
@@ -709,7 +709,7 @@ pub mod tests {
             token: [7; 32],
             control: Mutex::default(),
             end: OnceLock::new(),
-            stopped: AtomicBool::new(false),
+            release: Once::new(),
             timeout_ms: 3000,
         }))
     }
@@ -854,6 +854,57 @@ pub mod tests {
     }
 
     #[test]
+    fn foreground_stop_waits_for_background_release() {
+        struct Held(Sender<u8>, Mutex<Receiver<()>>);
+        impl Usb for Held {
+            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+                self.0.send(op).unwrap();
+                self.1
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Ok(data.len())
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        let (entered, requests) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let lease = Arc::new(Lease {
+            dev: Box::new(Held(entered, Mutex::new(held))),
+            token: [0; 32],
+            control: Mutex::default(),
+            end: OnceLock::new(),
+            release: Once::new(),
+            timeout_ms: 3000,
+        });
+        let background = lease.clone();
+        let heartbeat = thread::spawn(move || {
+            let _ = background.map_err(io::ErrorKind::TimedOut.into());
+            background.stop();
+        });
+        assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 0x38);
+        assert_eq!(lease.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let (done, waiting) = mpsc::channel();
+        let foreground = thread::spawn(move || {
+            lease.stop();
+            done.send(()).unwrap();
+        });
+        let early = waiting.recv_timeout(Duration::from_millis(80));
+        resume.send(()).unwrap();
+        heartbeat.join().unwrap();
+        foreground.join().unwrap();
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        waiting.try_recv().unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
     fn lease_stop_during_state_skips_keep_and_releases_once() {
         struct Blocking {
             log: Arc<Mutex<Vec<u8>>>,
@@ -898,7 +949,7 @@ pub mod tests {
             token: [0; 32],
             control: Mutex::default(),
             end: OnceLock::new(),
-            stopped: AtomicBool::new(false),
+            release: Once::new(),
             timeout_ms: 3000,
         });
         let check = lease.clone();
@@ -949,7 +1000,7 @@ pub mod tests {
                     token: [0; 32],
                     control: Mutex::default(),
                     end: OnceLock::new(),
-                    stopped: AtomicBool::new(false),
+                    release: Once::new(),
                     timeout_ms: 3000,
                 });
                 let link = Link::new(lease);
@@ -1035,7 +1086,7 @@ pub mod tests {
             token: [0; 32],
             control: Mutex::default(),
             end: OnceLock::new(),
-            stopped: AtomicBool::new(false),
+            release: Once::new(),
             timeout_ms: 3000,
         });
         let mut link = Link::new(lease.clone());

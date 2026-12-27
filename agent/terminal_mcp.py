@@ -44,6 +44,8 @@ class Terminal:
         self.worker = None
         self.lock = asyncio.Lock()
         self.generation = 0
+        # None -> starting -> None must never resurrect a queued request.
+        self.epoch = object()
         self.operation = None
         self.stderr_task = None
 
@@ -52,9 +54,9 @@ class Terminal:
         # Linearize data operations, but let disconnect invalidate the entire
         # queue synchronously. Never dispatch old work on a reopened client.
         ticket = self.generation
-        owner = self.worker
+        epoch = self.epoch
         async with self.lock:
-            if ticket != self.generation or owner is not self.worker:
+            if ticket != self.generation or epoch is not self.epoch:
                 raise ConnectionError("终端请求已取消")
             self.operation = asyncio.current_task()
             try:
@@ -77,6 +79,14 @@ class Terminal:
         return self.worker is not None and self.worker.returncode is None
 
     async def close(self):
+        try:
+            await self._close_worker()
+        finally:
+            # Also invalidate requests queued during spawn or teardown when
+            # no worker was published. Explicit disconnect cancels immediately.
+            self.epoch = object()
+
+    async def _close_worker(self):
         p, self.worker = self.worker, None
         if p is None:
             return
@@ -148,6 +158,7 @@ class Terminal:
                     except asyncio.CancelledError as exc:
                         cancelled = exc
                 self.worker = spawn.result()
+                self.epoch = object()
                 if cancelled is not None:
                     raise cancelled
             try:

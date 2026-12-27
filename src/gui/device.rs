@@ -2,11 +2,51 @@ use std::{io, process::Command};
 #[derive(Default)]
 pub struct Info {
     pub local: String,
+    pub adapter: Option<u64>,
     pub peers: Vec<(String, String)>,
+    pub peers_error: Option<String>,
+    pub(super) list_cached: bool,
     pub suspend: Option<bool>,
     pub ready: bool,
     #[cfg(target_os = "linux")]
     pub fast: Option<bool>,
+}
+
+impl Info {
+    // A refresh may have multiple observations (e.g. before and after
+    // authorization). Keep the newest complete list, even when it is empty.
+    pub(super) fn retain_list(&mut self, previous: &mut Self) {
+        if self.peers_error.is_some()
+            && !self.list_cached
+            && self.adapter.is_some()
+            && self.adapter == previous.adapter
+            && (previous.peers_error.is_none() || previous.list_cached)
+        {
+            self.peers = std::mem::take(&mut previous.peers);
+            self.list_cached = true;
+        }
+    }
+
+    pub(super) fn require_ready(&self) -> io::Result<()> {
+        if self.ready {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                self.peers_error
+                    .clone()
+                    .unwrap_or_else(|| "蓝牙未就绪，请检查适配器后刷新".into()),
+            ))
+        }
+    }
+
+    // Publish only complete enumerations. The GUI owns the last good list
+    // and can reuse it when the same adapter has a transient query failure.
+    fn paired(&mut self, peers: io::Result<Vec<(String, String)>>) {
+        match peers {
+            Ok(peers) => self.peers = peers,
+            Err(e) => self.peers_error = Some(format!("读取配对列表失败 · {e}")),
+        }
+    }
 }
 
 pub fn cmd(name: &str) -> Command {
@@ -100,34 +140,120 @@ mod os {
         else {
             return info;
         };
-        info.local = format!("hci0   {}", mac.trim());
-        if !cmd("systemctl")
-            .args(["is-active", "--quiet", "bluetooth"])
-            .status()
-            .is_ok_and(|r| r.success())
-        {
-            return info;
-        }
-        let s = ctl(&["show"]).unwrap_or_default();
-        info.ready = s.contains("Powered: yes");
+        info.adapter = crate::address(mac);
+        info.local = format!("hci0   {mac}");
+        discover(&mut info, service_status(), ctl);
         if let Ok(s) = output(cmd("sudo").args(["-n", "/usr/bin/btmgmt", "-i", "hci0", "info"])) {
             info.fast = fast_state(&s);
         }
-        // BlueZ 5.50 uses paired-devices. Newer releases use devices Paired.
-        let list = ctl(&["paired-devices"]).unwrap_or_default();
-        let paired = if list.lines().any(|line| line.starts_with("Device ")) {
-            list
-        } else {
-            ctl(&["devices", "Paired"]).unwrap_or_default()
-        };
-        for line in paired.lines() {
-            if let Some((mac, name)) = line.strip_prefix("Device ").and_then(|s| s.split_once(' '))
-                && crate::address(mac).is_some()
-            {
-                info.peers.push((mac.to_owned(), name.to_owned()));
-            }
-        }
         info
+    }
+
+    fn service_status() -> io::Result<()> {
+        output(cmd("systemctl").args(["is-active", "--quiet", "bluetooth"]))
+            .map(|_| ())
+            .map_err(|e| io::Error::other(format!("蓝牙服务未运行或状态查询失败 · {e}")))
+    }
+
+    fn discover(
+        info: &mut Info,
+        service: io::Result<()>,
+        mut query: impl FnMut(&[&str]) -> io::Result<String>,
+    ) {
+        // Any failure after identifying the controller invalidates this scan.
+        // Only a completed BlueZ query may publish an empty device list.
+        let result = service.and_then(|()| {
+            let state = query(&["show"])?;
+            info.ready = match state
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("Powered:"))
+                .map(str::trim)
+            {
+                Some("yes") => true,
+                Some("no") => false,
+                _ => return Err(io::Error::other("无法读取蓝牙开关状态")),
+            };
+            paired_devices(query)
+        });
+        info.paired(result);
+    }
+
+    #[test]
+    fn unavailable_service_and_incomplete_state_are_not_empty_lists() {
+        let mut info = Info::default();
+        discover(
+            &mut info,
+            Err(io::Error::other("service unavailable")),
+            |_| panic!("service down"),
+        );
+        assert!(
+            info.peers_error
+                .as_deref()
+                .unwrap()
+                .contains("service unavailable")
+        );
+        for status in ["No default controller available", "Powered: unknown"] {
+            let mut info = Info::default();
+            discover(&mut info, Ok(()), |args| {
+                assert_eq!(args, ["show"]);
+                Ok(status.into())
+            });
+            assert!(!info.ready && info.peers_error.is_some());
+        }
+        let mut info = Info::default();
+        discover(&mut info, Ok(()), |args| {
+            Ok(if args == ["show"] {
+                "Controller AA:BB:CC:DD:EE:FF\n\tPowered: yes".into()
+            } else {
+                String::new()
+            })
+        });
+        assert!(info.ready && info.peers_error.is_none() && info.peers.is_empty());
+    }
+
+    // BlueZ exposes different query verbs across supported Linux desktops.
+    fn paired_devices(
+        mut query: impl FnMut(&[&str]) -> io::Result<String>,
+    ) -> io::Result<Vec<(String, String)>> {
+        fn parse(text: String) -> io::Result<Vec<(String, String)>> {
+            text.lines()
+                .filter(|s| !s.trim().is_empty())
+                .map(|line| {
+                    let device = line
+                        .trim()
+                        .strip_prefix("Device ")
+                        .ok_or_else(|| io::Error::other("无法识别蓝牙查询结果"))?;
+                    let (mac, name) = device.split_once(' ').unwrap_or((device, device));
+                    if crate::address(mac).is_none() {
+                        return Err(io::Error::other("配对设备地址无效"));
+                    }
+                    Ok((mac.to_owned(), name.to_owned()))
+                })
+                .collect()
+        }
+        let first = query(&["paired-devices"]).and_then(parse);
+        if first.as_ref().is_ok_and(|peers| !peers.is_empty()) {
+            return first;
+        }
+        match query(&["devices", "Paired"]).and_then(parse) {
+            Ok(peers) => Ok(peers),
+            Err(e) => first.map_err(|prior| io::Error::other(format!("{prior} · {e}"))),
+        }
+    }
+    #[test]
+    fn distinguish_empty_from_failed_discovery() {
+        assert!(paired_devices(|_| Err(io::ErrorKind::TimedOut.into())).is_err());
+        assert!(paired_devices(|_| Ok("Invalid command".into())).is_err());
+        assert!(paired_devices(|_| Ok(String::new())).unwrap().is_empty());
+        let found = paired_devices(|args| {
+            if args.len() == 1 {
+                Err(io::ErrorKind::Unsupported.into())
+            } else {
+                Ok("Device AA:BB:CC:DD:EE:FF Desk".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(found[0].1, "Desk");
     }
     // Only fixed system tools and hci0's resolved USB power attribute are passed to polkit.
     fn admin(args: &[&str], input: &str) -> io::Result<()> {
@@ -171,11 +297,7 @@ mod os {
         if !std::path::Path::new("/sys/class/bluetooth/hci0").exists() {
             return Err(io::Error::other("未检测到 hci0，请检查蓝牙适配器与驱动"));
         }
-        if !cmd("systemctl")
-            .args(["is-active", "--quiet", "bluetooth"])
-            .status()
-            .is_ok_and(|r| r.success())
-        {
+        if service_status().is_err() {
             admin(&["/bin/systemctl", "start", "bluetooth"], "")?;
         }
         for _ in 0..12 {
@@ -257,7 +379,61 @@ mod os {
 mod os {
     use super::*;
     use std::{mem::size_of, ptr::null_mut};
-    use windows_sys::Win32::{Devices::Bluetooth::*, Foundation::CloseHandle, System::Power::*};
+    use windows_sys::Win32::{
+        Devices::Bluetooth::*,
+        Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GetLastError},
+        System::Power::*,
+    };
+    fn enumeration_end<T>(code: u32, complete: T) -> io::Result<T> {
+        match code {
+            ERROR_NO_MORE_ITEMS => Ok(complete),
+            other => Err(io::Error::from_raw_os_error(other as i32)),
+        }
+    }
+
+    fn paired_devices(
+        params: &BLUETOOTH_DEVICE_SEARCH_PARAMS,
+    ) -> io::Result<Vec<(String, String)>> {
+        let mut peers = Vec::new();
+        let mut d = BLUETOOTH_DEVICE_INFO {
+            dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as _,
+            ..Default::default()
+        };
+        unsafe {
+            let devices = BluetoothFindFirstDevice(params, &mut d);
+            if devices.is_null() {
+                enumeration_end(GetLastError(), peers)
+            } else {
+                let end = loop {
+                    peers.push((format_mac(d.Address.Anonymous.ullLong), name(&d.szName)));
+                    if BluetoothFindNextDevice(devices, &mut d) == 0 {
+                        break GetLastError();
+                    }
+                };
+                BluetoothFindDeviceClose(devices);
+                enumeration_end(end, peers)
+            }
+        }
+    }
+
+    #[test]
+    fn paired_list_requires_normal_end_even_after_first_device() {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+        for peers in [
+            vec![],
+            vec![("AA:BB:CC:DD:EE:FF".to_owned(), "Desk".to_owned())],
+        ] {
+            let mut failed = Info::default();
+            failed.paired(enumeration_end(ERROR_INVALID_HANDLE, peers.clone()));
+            assert!(failed.peers_error.is_some());
+            assert!(failed.peers.is_empty());
+            let mut complete = Info::default();
+            complete.paired(enumeration_end(ERROR_NO_MORE_ITEMS, peers.clone()));
+            assert!(complete.peers_error.is_none());
+            assert_eq!(complete.peers, peers);
+        }
+    }
+
     fn format_mac(mac: u64) -> String {
         mac.to_be_bytes()[2..]
             .iter()
@@ -319,6 +495,10 @@ if(!($radios | Where-Object State -eq On)){
                 &mut handle,
             );
             if f.is_null() {
+                if let Err(error) = enumeration_end(GetLastError(), ()) {
+                    info.local = "蓝牙适配器查询失败".into();
+                    info.peers_error = Some(format!("读取蓝牙适配器失败 · {error}"));
+                }
                 return info;
             }
             BluetoothFindRadioClose(f);
@@ -326,36 +506,27 @@ if(!($radios | Where-Object State -eq On)){
                 dwSize: size_of::<BLUETOOTH_RADIO_INFO>() as _,
                 ..Default::default()
             };
-            if BluetoothGetRadioInfo(handle, &mut radio) == 0 {
-                info.local = format!(
-                    "{}   {}",
-                    name(&radio.szName),
-                    format_mac(radio.address.Anonymous.ullLong)
-                );
+            let status = BluetoothGetRadioInfo(handle, &mut radio);
+            if status == 0 {
+                let mac = format_mac(radio.address.Anonymous.ullLong);
+                info.adapter = crate::address(&mac);
+                info.local = format!("{}   {mac}", name(&radio.szName));
                 info.ready = true;
-            }
-            let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
-                dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as _,
-                hRadio: handle,
-                fReturnAuthenticated: 1,
-                ..Default::default()
-            };
-            let mut d = BLUETOOTH_DEVICE_INFO {
-                dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as _,
-                ..Default::default()
-            };
-            let devices = BluetoothFindFirstDevice(&params, &mut d);
-            if !devices.is_null() {
-                loop {
-                    info.peers
-                        .push((format_mac(d.Address.Anonymous.ullLong), name(&d.szName)));
-                    if BluetoothFindNextDevice(devices, &mut d) == 0 {
-                        break;
-                    }
-                }
-                BluetoothFindDeviceClose(devices);
+                info.paired(paired_devices(&BLUETOOTH_DEVICE_SEARCH_PARAMS {
+                    dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as _,
+                    hRadio: handle,
+                    fReturnAuthenticated: 1,
+                    ..Default::default()
+                }));
+            } else {
+                info.local = "蓝牙适配器查询失败".into();
+                let error = io::Error::from_raw_os_error(status as i32);
+                info.peers_error = Some(format!("读取蓝牙适配器失败 · {error}"));
             }
             CloseHandle(handle);
+        }
+        if !info.ready {
+            return info;
         }
         info.suspend = powershell("$item[0].Enable")
             .ok()
@@ -416,19 +587,75 @@ if(!($radios | Where-Object State -eq On)){
 }
 pub use os::*;
 
+pub fn apply_setting(
+    apply: impl FnOnce() -> io::Result<()>,
+    inspect: impl FnOnce() -> Info,
+    confirm: impl FnOnce(&Info) -> io::Result<String>,
+) -> (Info, io::Result<String>) {
+    let submitted = apply();
+    let info = inspect();
+    let result = submitted.and_then(|()| confirm(&info));
+    (info, result)
+}
+
+pub fn confirm_setting(name: &str, desired: bool, state: Option<bool>) -> io::Result<String> {
+    match state {
+        None => Ok(format!("{name}设置已提交，未能读取当前状态")),
+        Some(actual) if actual != desired => Err(io::Error::other(format!("{name}状态未改变"))),
+        Some(true) => Ok(format!("已开启{name}")),
+        Some(false) => Ok(format!("已关闭{name}")),
+    }
+}
+
+#[test]
+fn setting_feedback_uses_one_snapshot_and_preserves_submission_errors() {
+    for state in [None, Some(false), Some(true)] {
+        let (info, result) = apply_setting(
+            || Ok(()),
+            || Info {
+                suspend: state,
+                ..Default::default()
+            },
+            |info| confirm_setting("休眠", false, info.suspend),
+        );
+        assert_eq!(info.suspend, state);
+        match state {
+            None => assert!(result.unwrap().contains("未能读取")),
+            Some(true) => assert!(result.unwrap_err().to_string().contains("未改变")),
+            Some(false) => assert!(result.unwrap().contains("已关闭")),
+        }
+    }
+    let (_, result) = apply_setting(
+        || Err(io::Error::other("denied")),
+        Info::default,
+        |_| panic!("failed"),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "denied");
+}
+
 pub fn startup() -> (Info, io::Result<String>) {
-    let power = enable();
-    let mut current = info();
+    configure_adapter(enable(), info, toggle_suspend)
+}
+fn configure_adapter(
+    power: io::Result<()>,
+    mut inspect: impl FnMut() -> Info,
+    suspend: impl FnOnce(bool) -> io::Result<()>,
+) -> (Info, io::Result<String>) {
+    let mut current = inspect();
     let result = (|| {
-        if !current.ready {
-            power?;
-            return Err(io::Error::other("蓝牙未就绪，请检查适配器后刷新"));
-        }
-        if current.suspend == Some(true) {
-            toggle_suspend(false)?;
-            current = info();
-        }
         power?;
+        current.require_ready()?;
+        if current.suspend == Some(true) {
+            let submitted = suspend(false);
+            let mut refreshed = inspect();
+            refreshed.retain_list(&mut current);
+            current = refreshed;
+            submitted?;
+            current.require_ready()?;
+        }
+        if let Some(error) = &current.peers_error {
+            return Err(io::Error::other(error.clone()));
+        }
         match current.suspend {
             Some(false) => Ok(format!(
                 "蓝牙已启用，休眠已关闭，已配对 {} 台设备",
@@ -439,4 +666,88 @@ pub fn startup() -> (Info, io::Result<String>) {
         }
     })();
     (current, result)
+}
+
+#[test]
+fn startup_validates_the_final_snapshot_after_authorization() {
+    let mut reads = 0;
+    let (final_state, status) = configure_adapter(
+        Ok(()),
+        || {
+            reads += 1;
+            Info {
+                ready: reads == 1,
+                suspend: Some(reads == 1),
+                ..Default::default()
+            }
+        },
+        |on| {
+            assert!(!on);
+            Ok(())
+        },
+    );
+    assert_eq!(reads, 2);
+    assert!(!final_state.ready);
+    assert!(status.unwrap_err().to_string().contains("未就绪"));
+    let (_, status) = configure_adapter(
+        Ok(()),
+        || Info {
+            ready: false,
+            suspend: Some(true),
+            ..Default::default()
+        },
+        |_| panic!("must not request power control while offline"),
+    );
+    assert!(status.is_err());
+}
+
+#[test]
+fn startup_preserves_the_latest_complete_list_on_a_failed_reread() {
+    for peers in [
+        vec![],
+        vec![("11:22:33:44:55:66".to_owned(), "current".to_owned())],
+    ] {
+        let mut snapshots = [
+            Info {
+                ready: true,
+                adapter: Some(1),
+                suspend: Some(true),
+                peers: peers.clone(),
+                ..Default::default()
+            },
+            Info {
+                ready: true,
+                adapter: Some(1),
+                suspend: Some(false),
+                peers_error: Some("read failed".into()),
+                ..Default::default()
+            },
+        ]
+        .into_iter();
+        let (mut info, status) =
+            configure_adapter(Ok(()), || snapshots.next().unwrap(), |_| Ok(()));
+        assert_eq!(status.unwrap_err().to_string(), "read failed");
+        assert!(info.list_cached && info.peers_error.is_some());
+        let mut older = Info {
+            adapter: Some(1),
+            peers: vec![("AA:BB:CC:DD:EE:FF".into(), "old".into())],
+            ..Default::default()
+        };
+        info.retain_list(&mut older);
+        assert_eq!(info.peers, peers);
+    }
+}
+
+#[test]
+fn startup_failure_preserves_first_error_and_skips_power_change() {
+    let (_, result) = configure_adapter(
+        Err(io::Error::other("enable failed")),
+        || Info {
+            ready: true,
+            suspend: Some(true),
+            ..Info::default()
+        },
+        |_| panic!("unexpected second authorization"),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "enable failed");
 }

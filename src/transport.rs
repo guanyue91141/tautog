@@ -48,11 +48,25 @@ fn recv(r: &mut impl Read) -> io::Result<Vec<u8>> {
     r.read_exact(&mut hdr)?;
     let len = u16::from_be_bytes(hdr) as usize;
     if !(1..=MAX).contains(&len) {
-        return Err(io::Error::other("无效的数据帧"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "无效的数据帧"));
     }
     let mut data = vec![0; len];
     r.read_exact(&mut data)?;
     Ok(data)
+}
+
+// Credential rejection is a peer-verification result, never an I/O error
+// category. The listener's attempt budget depends on this distinction.
+#[derive(Debug)]
+enum HandshakeError {
+    Rejected,
+    BeforeAuth(io::Error),
+    Negotiation(io::Error),
+}
+impl From<io::Error> for HandshakeError {
+    fn from(error: io::Error) -> Self {
+        Self::BeforeAuth(error)
+    }
 }
 
 // SPAKE2 derives a fresh key from the code. Noise confirms it and protects every record.
@@ -61,7 +75,7 @@ fn handshake(
     pin: [u8; 6],
     server: bool,
     proxy_flag: bool,
-) -> io::Result<(Cipher, SessionMode)> {
+) -> Result<(Cipher, SessionMode), HandshakeError> {
     let password = Password::new(pin);
     let a = Identity::new(b"tautog/client/v3");
     let b = Identity::new(b"tautog/server/v3");
@@ -73,7 +87,7 @@ fn handshake(
     send(stream, &hello)?;
     let key = state
         .finish(&recv(stream)?)
-        .map_err(|_| io::Error::other("配对失败"))?;
+        .map_err(|_| HandshakeError::Rejected)?;
     noise(stream, &key, b"tautog/v3.2", server, proxy_flag)
 }
 
@@ -83,7 +97,19 @@ fn noise(
     prologue: &[u8],
     server: bool,
     proxy_flag: bool,
-) -> io::Result<(Cipher, SessionMode)> {
+) -> Result<(Cipher, SessionMode), HandshakeError> {
+    let cipher = authenticate_noise(stream, key, prologue, server)?;
+    let mode =
+        negotiate_mode(stream, &cipher, server, proxy_flag).map_err(HandshakeError::Negotiation)?;
+    Ok((cipher, mode))
+}
+
+fn authenticate_noise(
+    stream: &mut (impl Read + Write),
+    key: &[u8],
+    prologue: &[u8],
+    server: bool,
+) -> Result<Cipher, HandshakeError> {
     let builder = snow::Builder::new(
         "Noise_NNpsk0_25519_ChaChaPoly_SHA256"
             .parse()
@@ -104,50 +130,53 @@ fn noise(
             send(stream, &buf[..len])?;
         } else {
             hs.read_message(&recv(stream)?, &mut buf)
-                .map_err(io::Error::other)?;
+                .map_err(|_| HandshakeError::Rejected)?;
         }
     }
-    let mut state = hs.into_transport_mode().map_err(io::Error::other)?;
-    let mode = if server {
-        let n = state
-            .read_message(&recv(stream)?, &mut buf)
-            .map_err(io::Error::other)?;
-        match &buf[..n] {
-            PROTO_TERM => SessionMode::Terminal,
+    let state = hs.into_transport_mode().map_err(io::Error::other)?;
+    Ok(Arc::new(Mutex::new(state)))
+}
+
+fn negotiate_mode(
+    stream: &mut (impl Read + Write),
+    key: &Cipher,
+    server: bool,
+    proxy_flag: bool,
+) -> io::Result<SessionMode> {
+    if server {
+        match receive_record(stream, key)?.as_slice() {
+            PROTO_TERM => Ok(SessionMode::Terminal),
             PROTO_MUX => {
-                let ack = if proxy_flag { b"proxy:1" } else { b"proxy:0" };
-                let len = state
-                    .write_message(ack, &mut buf)
-                    .map_err(io::Error::other)?;
-                send(stream, &buf[..len])?;
-                SessionMode::Mux {
+                send_record(
+                    stream,
+                    key,
+                    if proxy_flag { b"proxy:1" } else { b"proxy:0" },
+                )?;
+                Ok(SessionMode::Mux {
                     allow_proxy: proxy_flag,
-                }
+                })
             }
-            _ => return Err(io::Error::other("请求无效")),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "未知的会话模式，请检查两端程序版本",
+            )),
         }
     } else if proxy_flag {
-        let n = state
-            .write_message(PROTO_MUX, &mut buf)
-            .map_err(io::Error::other)?;
-        send(stream, &buf[..n])?;
-        let m = state
-            .read_message(&recv(stream)?, &mut buf)
-            .map_err(io::Error::other)?;
-        match &buf[..m] {
-            b"proxy:1" => SessionMode::Mux { allow_proxy: true },
-            b"proxy:0" => SessionMode::Mux { allow_proxy: false },
-            _ => return Err(io::Error::other("服务端不支持代理模式")),
+        send_record(stream, key, PROTO_MUX)?;
+        match receive_record(stream, key)?.as_slice() {
+            b"proxy:1" => Ok(SessionMode::Mux { allow_proxy: true }),
+            b"proxy:0" => Ok(SessionMode::Mux { allow_proxy: false }),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "代理协商响应无效，请检查两端程序版本",
+            )),
         }
     } else {
-        let n = state
-            .write_message(PROTO_TERM, &mut buf)
-            .map_err(io::Error::other)?;
-        send(stream, &buf[..n])?;
-        SessionMode::Terminal
-    };
-    Ok((Arc::new(Mutex::new(state)), mode))
+        send_record(stream, key, PROTO_TERM)?;
+        Ok(SessionMode::Terminal)
+    }
 }
+
 fn mux_upload_term(
     mut reader: impl Read,
     sender: MuxSender,
@@ -507,12 +536,12 @@ impl Transport {
         }
     }
 }
-fn with_timeout<T>(
+fn with_timeout<T, E: From<io::Error>>(
     cancel: &Arc<Cancellation>,
     wait: u8,
     message: &'static str,
-    run: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     let timer = cancel.clone();
     let (tx, rx) = mpsc::channel();
     let h = thread::spawn(move || {
@@ -527,7 +556,7 @@ fn with_timeout<T>(
     let _ = tx.send(());
     let _ = h.join();
     if cancel.first.get().is_some() {
-        return Err(io::ErrorKind::ConnectionAborted.into());
+        return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
     }
     ret
 }
@@ -567,7 +596,7 @@ fn receive_record(link: &mut impl Read, key: &Cipher) -> io::Result<Vec<u8>> {
         .lock()
         .unwrap()
         .read_message(&data, &mut buf)
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "会话记录无效"))?;
     buf.truncate(n);
     Ok(buf)
 }
@@ -581,13 +610,7 @@ fn confirm_terminal(
     let confirm = with_timeout(cancel, wait, "等待终端启动超时", || {
         receive_record(link, key)
     })
-    .map_err(|e| {
-        if e.kind() == io::ErrorKind::Other {
-            (End::Protocol, "会话确认无效".into())
-        } else {
-            io_failure(e)
-        }
-    })?;
+    .map_err(io_failure)?;
     match confirm.as_slice() {
         b"ready" => Ok(()),
         b"failed" => {
@@ -660,16 +683,14 @@ fn forward_input(
         }
     }
 }
-fn handshake_failure(e: io::Error, server: bool) -> Outcome {
-    match e.kind() {
-        io::ErrorKind::UnexpectedEof if !server => (
+fn handshake_failure(e: HandshakeError, server: bool) -> Outcome {
+    match e {
+        HandshakeError::Rejected => (End::Authentication, "身份验证失败，请核对设备和凭据".into()),
+        HandshakeError::BeforeAuth(e) if !server && e.kind() == io::ErrorKind::UnexpectedEof => (
             End::Authentication,
             "验证完成前对端已关闭，请核对配对码和设备连接".into(),
         ),
-        io::ErrorKind::Other | io::ErrorKind::InvalidData => {
-            (End::Authentication, "身份验证失败，请核对设备和凭据".into())
-        }
-        _ => io_failure(e),
+        HandshakeError::BeforeAuth(e) | HandshakeError::Negotiation(e) => io_failure(e),
     }
 }
 impl SessionRuntime {
@@ -1262,7 +1283,7 @@ mod tests {
     #[test]
     fn deadline_keeps_original_reason_after_cancellation() {
         let cancel = Arc::new(Cancellation::default());
-        let err = with_timeout(&cancel, 0, "等待终端启动超时", || {
+        let err: io::Error = with_timeout(&cancel, 0, "等待终端启动超时", || {
             while cancel.first.get().is_none() {
                 thread::yield_now();
             }
@@ -1715,10 +1736,49 @@ mod tests {
         ));
     }
     #[test]
+    fn authenticated_mode_errors_do_not_count_as_bad_credentials() {
+        for server in [true, false] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let key = authenticate_noise(&mut stream, &[7; 32], S2_PROLOGUE, !server).unwrap();
+                if !server {
+                    assert_eq!(receive_record(&mut stream, &key).unwrap(), PROTO_MUX);
+                }
+                send_record(&mut stream, &key, b"unknown").unwrap();
+            });
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let error = noise(&mut stream, &[7; 32], S2_PROLOGUE, server, true)
+                .err()
+                .expect("invalid mode");
+            peer.join().unwrap();
+            let (reason, message) = handshake_failure(error, server);
+            assert_eq!(reason, End::Protocol);
+            assert!(message.contains("版本"));
+        }
+    }
+    #[test]
     fn incomplete_handshake_is_not_a_bad_pin_attempt() {
-        let err = io::ErrorKind::UnexpectedEof;
-        assert_eq!(handshake_failure(err.into(), true).0, End::Transport);
-        assert_eq!(handshake_failure(err.into(), false).0, End::Authentication);
+        let eof = || HandshakeError::BeforeAuth(io::ErrorKind::UnexpectedEof.into());
+        assert_eq!(handshake_failure(eof(), true).0, End::Transport);
+        assert_eq!(handshake_failure(eof(), false).0, End::Authentication);
+    }
+    #[test]
+    fn ordinary_io_failures_never_consume_the_credential_budget() {
+        for server in [false, true] {
+            for err in [
+                HandshakeError::from(io::Error::other("USB I/O")),
+                HandshakeError::Negotiation(io::Error::other("USB I/O")),
+                HandshakeError::Negotiation(io::ErrorKind::UnexpectedEof.into()),
+            ] {
+                assert_eq!(handshake_failure(err, server).0, End::Transport);
+            }
+            assert_eq!(
+                handshake_failure(HandshakeError::Rejected, server).0,
+                End::Authentication
+            );
+        }
     }
     #[test]
     fn wrong() {

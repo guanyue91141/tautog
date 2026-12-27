@@ -167,6 +167,11 @@ fn format_rate(bps: u64) -> String {
 type Scan = Receiver<(device::Info, Result<String, String>)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Discovery(Option<u64>),
+    Action,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Refresh {
     Background,
     Queued,
@@ -176,11 +181,14 @@ enum Refresh {
 struct App {
     cfg: Config,
     info: device::Info,
-    scan: Option<(Option<u64>, Scan)>,
+    scan: Option<(Purpose, Scan)>,
+    adapter_result: Option<Result<String, String>>,
+    output_error: Option<String>,
     load_error: Option<io::Error>,
     save_error: Option<String>,
     boards: Vec<Board>,
     usb_scan: Option<Receiver<io::Result<wireless::Scan>>>,
+    discover_usb: fn(bool) -> io::Result<wireless::Scan>,
     refresh_mode: Refresh,
     usb_scan_failed: bool,
     pending_wireless_start: bool,
@@ -196,6 +204,7 @@ struct App {
     status: String,
     error: bool,
     active: bool,
+    screen_published: bool,
     code: String,
     remember: bool,
     stats: SessionStats,
@@ -225,10 +234,13 @@ impl App {
             cfg,
             info: Default::default(),
             scan: None,
+            adapter_result: None,
+            output_error: None,
             load_error: None,
             save_error: None,
             boards: Vec::new(),
             usb_scan: None,
+            discover_usb: wireless::scan,
             refresh_mode: Refresh::Background,
             usb_scan_failed: false,
             pending_wireless_start: false,
@@ -244,6 +256,7 @@ impl App {
             status: String::new(),
             error: false,
             active: false,
+            screen_published: false,
             code: String::new(),
             remember: false,
             stats: SessionStats::default(),
@@ -279,6 +292,8 @@ impl App {
     }
     fn init_mode(&mut self, ctx: &Context) {
         self.scan = None;
+        self.adapter_result = None;
+        self.output_error = None;
         self.usb_scan = None;
         self.usb_scan_failed = false;
         self.pending_wireless_start = false;
@@ -286,6 +301,7 @@ impl App {
         self.info = Default::default();
         self.boards.clear();
         self.vt = Default::default();
+        self.screen_published = false;
         self.restore_code();
         ctx.send_viewport_cmd(ViewportCommand::Title(
             if self.cfg.wireless {
@@ -300,7 +316,7 @@ impl App {
             self.scan_usb(ctx, false);
         } else {
             self.note("正在启用蓝牙并关闭适配器休眠", false);
-            self.scan_device(ctx, device::startup);
+            self.scan_device(ctx, self.discovery(), device::startup);
         }
     }
     fn scan_usb(&mut self, ctx: &Context, manual: bool) {
@@ -321,8 +337,9 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.usb_scan = Some(rx);
         let ctx = ctx.clone();
+        let discover = self.discover_usb;
         thread::spawn(move || {
-            let _ = tx.send(wireless::scan(manual));
+            let _ = tx.send(discover(manual));
             ctx.request_repaint();
         });
     }
@@ -500,29 +517,34 @@ impl App {
         self.log
             .push_back(format!("{:02}:{:02}    {}", t / 60, t % 60, s));
     }
-    fn action(
+    fn setting(
         &mut self,
         ctx: &Context,
-        task: impl FnOnce() -> io::Result<String> + Send + 'static,
+        apply: impl FnOnce() -> io::Result<()> + Send + 'static,
+        confirm: impl FnOnce(&device::Info) -> io::Result<String> + Send + 'static,
     ) {
-        self.scan_device(ctx, move || {
-            let result = task();
-            (device::info(), result)
+        self.scan_device(ctx, Purpose::Action, move || {
+            device::apply_setting(apply, device::info, confirm)
         });
     }
-    fn begin_scan(&mut self, rx: Scan) {
-        self.scan = Some((self.idle().then_some(self.supervisor.id), rx));
+    fn discovery(&self) -> Purpose {
+        Purpose::Discovery(self.idle().then_some(self.supervisor.id))
+    }
+    fn begin_scan(&mut self, purpose: Purpose, rx: Scan) {
+        self.adapter_result = None;
+        self.scan = Some((purpose, rx));
     }
     fn scan_device(
         &mut self,
         ctx: &Context,
+        purpose: Purpose,
         task: impl FnOnce() -> (device::Info, io::Result<String>) + Send + 'static,
     ) {
         if self.scan.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.begin_scan(rx);
+        self.begin_scan(purpose, rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let (info, result) = task();
@@ -535,7 +557,51 @@ impl App {
             self.note("正在检测 S2 无线板卡", false);
             self.scan_usb(ctx, true);
         } else {
-            self.action(ctx, || Ok(String::new()));
+            self.scan_device(ctx, self.discovery(), || {
+                (device::info(), Ok(String::new()))
+            });
+        }
+    }
+    fn finish_scan(
+        &mut self,
+        purpose: Purpose,
+        message: Option<(device::Info, Result<String, String>)>,
+    ) {
+        let announce = self.idle() && purpose == Purpose::Discovery(Some(self.supervisor.id));
+        let result = if let Some((mut info, result)) = message {
+            let error = info.peers_error.clone();
+            info.retain_list(&mut self.info);
+            info.peers.sort_by_key(|(_, name)| name.to_lowercase());
+            self.info = info;
+            if error.is_none() && announce && self.cfg.mac.is_empty() && self.info.peers.len() == 1
+            {
+                self.cfg.mac = self.info.peers[0].0.clone();
+                self.restore_code();
+            }
+            match (result, error) {
+                (Err(e), _) => Err(e),
+                (Ok(message), Some(e)) if !message.is_empty() => Err(format!("{message} · {e}")),
+                (Ok(_), Some(e)) => Err(e),
+                (Ok(message), _) if !message.is_empty() => Ok(message),
+                _ if self.info.ready => Ok(format!(
+                    "本机蓝牙已就绪，已配对 {} 台设备",
+                    self.info.peers.len()
+                )),
+                _ => Err("蓝牙尚未就绪，请启用适配器后刷新".into()),
+            }
+        } else {
+            Err("蓝牙检测线程已退出，请重新刷新".into())
+        };
+        // A user command owns its own feedback even if the session changes
+        // while a permission dialog is open. Discovery never owns that slot.
+        let text = match &result {
+            Ok(s) | Err(s) => s,
+        };
+        if announce {
+            self.note(text, result.is_err());
+        } else if purpose == Purpose::Action || result.is_err() {
+            self.log_line(text);
+            self.adapter_result = Some(result);
         }
     }
     fn poll(&mut self, ctx: &Context) {
@@ -545,44 +611,16 @@ impl App {
         if self.cfg.wireless {
             self.poll_usb(ctx);
         }
-        // Discovery can refresh the list across attempts, but only a scan
-        // started in the current idle generation owns the status line.
-        let announce = self.idle()
-            && self
-                .scan
-                .as_ref()
-                .is_some_and(|(id, _)| *id == Some(self.supervisor.id));
-        let completed = match self.scan.as_ref().map(|(_, rx)| rx.try_recv()) {
-            Some(Ok(result)) => Some(result),
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+        if let Some((purpose, rx)) = &self.scan {
+            let purpose = *purpose;
+            let received = match rx.try_recv() {
+                Ok(result) => Some(Some(result)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(message) = received {
                 self.scan = None;
-                if announce {
-                    self.note("蓝牙检测线程已退出，请重新刷新", true);
-                } else {
-                    self.log_line("蓝牙检测线程已退出，请重新刷新");
-                }
-                None
-            }
-            _ => None,
-        };
-        if let Some((info, result)) = completed {
-            self.scan = None;
-            self.info = info;
-            self.info.peers.sort_by_key(|(_, name)| name.to_lowercase());
-            if announce && self.cfg.mac.is_empty() && self.info.peers.len() == 1 {
-                self.cfg.mac = self.info.peers[0].0.clone();
-                self.restore_code();
-            }
-            match result {
-                Err(e) if !announce => self.log_line(&e),
-                Ok(_) if !announce => {}
-                Ok(msg) if !msg.is_empty() => self.note(msg, false),
-                Ok(_) if self.info.ready => self.note(
-                    format!("本机蓝牙已就绪，已配对 {} 台设备", self.info.peers.len()),
-                    false,
-                ),
-                Ok(_) => self.note("蓝牙尚未就绪，请启用适配器后刷新", true),
-                Err(e) => self.note(e, true),
+                self.finish_scan(purpose, message);
             }
         }
         if self.awake.failed() {
@@ -607,7 +645,13 @@ impl App {
                     Msg::Log(line) => {
                         if server {
                             self.note(line, false);
+                        } else {
+                            self.log_line(&line);
                         }
+                    }
+                    Msg::OutputError(err) => {
+                        self.log_line(&err);
+                        self.output_error = Some(err);
                     }
                     Msg::State(ev) => {
                         if !self.supervisor.observe(&ev) {
@@ -615,6 +659,7 @@ impl App {
                         }
                         self.active = ev.phase == Phase::Active;
                         if self.active {
+                            self.screen_published = !server;
                             self.proxy_ready = ev.proxy;
                         }
                         if ev.end.is_none() {
@@ -696,7 +741,9 @@ impl App {
         let screen = terminal::Screen::default();
         match Session::start(id, &self.cfg, code, ctx, screen.clone()) {
             Ok(s) => {
+                self.output_error = None;
                 self.vt = screen;
+                self.screen_published = false;
                 self.focus = !s.server;
                 self.job = Some(s);
                 self.active = false;
@@ -1075,18 +1122,13 @@ impl App {
                     ui.add_enabled_ui(state.is_some(), |ui| {
                         if button(ui, name, half, false) {
                             let desired = !state.unwrap();
-                            self.action(&ctx, move || {
-                                device::toggle_suspend(desired)?;
-                                if device::info().suspend != Some(desired) {
-                                    return Err(io::Error::other("适配器电源状态未改变"));
-                                }
-                                Ok(if desired {
-                                    "已恢复适配器自动休眠"
-                                } else {
-                                    "已关闭适配器自动休眠"
-                                }
-                                .into())
-                            });
+                            self.setting(
+                                &ctx,
+                                move || device::toggle_suspend(desired),
+                                move |info| {
+                                    device::confirm_setting("适配器自动休眠", desired, info.suspend)
+                                },
+                            );
                         }
                     })
                     .response
@@ -1129,9 +1171,9 @@ impl App {
                 #[cfg(target_os = "linux")]
                 if !self.info.ready {
                     if button(ui, "启用蓝牙", half, true) {
-                        self.action(&ctx, || {
-                            device::enable()?;
-                            Ok("已请求启用蓝牙".into())
+                        self.setting(&ctx, device::enable, |info| {
+                            info.require_ready()?;
+                            Ok("蓝牙已启用".into())
                         });
                     }
                 } else {
@@ -1150,18 +1192,11 @@ impl App {
                     if let Some(on) = desired
                         && desired != self.info.fast
                     {
-                        self.scan_device(&ctx, move || {
-                            let result = device::fast(on);
-                            let info = device::info();
-                            let result = result.and_then(|()| match info.fast {
-                                Some(actual) if actual != on => {
-                                    Err(io::Error::other("快速连接状态未改变"))
-                                }
-                                None => Ok("快速连接设置已提交，未能读取当前状态".into()),
-                                _ => Ok("快速连接设置已更新".into()),
-                            });
-                            (info, result)
-                        });
+                        self.setting(
+                            &ctx,
+                            move || device::fast(on),
+                            move |info| device::confirm_setting("快速连接", on, info.fast),
+                        );
                     }
                 }
                 #[cfg(windows)]
@@ -1181,6 +1216,22 @@ impl App {
                 }
             });
         });
+        if !self.cfg.wireless
+            && let Some(result) = &self.adapter_result
+        {
+            let (message, color) = match result {
+                Ok(msg) => (msg, BLUE),
+                Err(err) => (err, Color32::from_rgb(176, 55, 51)),
+            };
+            ui.add(Label::new(RichText::new(message).color(color)).truncate())
+                .on_hover_text(message);
+        }
+    }
+    // A prompt can precede Active on a different pipe. Publish the screen
+    // and the input focus together. Retain the last frame after shutdown.
+    fn screen_visible(&self) -> bool {
+        // Scrolling across blank pages must not destroy the history view.
+        self.screen_published
     }
     fn console(&mut self, ui: &mut Ui, rect: Rect) {
         let p = ui.painter().clone();
@@ -1224,7 +1275,7 @@ impl App {
             Stroke::new(1_f32, Color32::from_rgb(45, 60, 80)),
         );
         let inner = Rect::from_min_max(tl + vec2(19., 66.), rect.max - vec2(19., 15.));
-        let toolbar = Rect::from_min_size(rect.right_top() + vec2(-182., 9.), vec2(166., 32.));
+        let toolbar = Rect::from_min_size(rect.right_top() + vec2(-222., 9.), vec2(206., 32.));
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(toolbar)
@@ -1232,13 +1283,17 @@ impl App {
             |ui| {
                 let link =
                     |s: &str| Button::new(RichText::new(s).color(dim).size(13.)).frame(false);
-                if ui.add(link("复制")).on_hover_text("复制当前屏幕").clicked() {
-                    ctx.copy_text(if self.cfg.server {
-                        self.log.iter().cloned().collect::<Vec<_>>().join("\n")
+                if ui
+                    .add_enabled(self.cfg.server || self.screen_visible(), link("复制"))
+                    .on_hover_text("复制当前屏幕")
+                    .clicked()
+                {
+                    if self.cfg.server {
+                        ctx.copy_text(self.log.iter().cloned().collect::<Vec<_>>().join("\n"));
                     } else {
-                        self.vt.contents()
-                    });
-                    self.focus = true;
+                        self.vt.copy_to(&ctx);
+                        self.focus = true;
+                    }
                 }
                 if !self.cfg.server
                     && self.active
@@ -1250,6 +1305,23 @@ impl App {
                     }
                     self.focus = true;
                 }
+                if !self.cfg.server {
+                    ui.menu_button("日志", |ui| {
+                        ui.set_max_width(480.);
+                        if ui.button("复制日志").clicked() {
+                            ctx.copy_text(self.log.iter().cloned().collect::<Vec<_>>().join("\n"));
+                            ui.close_menu();
+                        }
+                        ScrollArea::vertical()
+                            .max_height(260.)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &self.log {
+                                    ui.label(line);
+                                }
+                            });
+                    });
+                }
             },
         );
         if self.cfg.server {
@@ -1260,7 +1332,7 @@ impl App {
                     }
                 });
             });
-        } else if self.active || !self.vt.contents().is_empty() {
+        } else if self.screen_visible() {
             let tx = self.job.as_ref().filter(|_| self.active).map(|s| &s.tx);
             if let Err(err) = terminal::draw(
                 ui,
@@ -1268,7 +1340,7 @@ impl App {
                 &self.vt,
                 tx,
                 self.cfg.font,
-                tx.is_some() && std::mem::take(&mut self.focus),
+                std::mem::take(&mut self.focus),
             ) {
                 self.input_error(err)
             }
@@ -1654,6 +1726,11 @@ impl eframe::App for App {
                         } else {
                             SUB
                         }));
+                        if let Some(err) = &self.output_error {
+                            ui.separator();
+                            ui.colored_label(Color32::from_rgb(176, 55, 51), "终端输出异常")
+                                .on_hover_text(err);
+                        }
                         if let Some(err) = &self.save_error
                             && self.status != *err
                         {
@@ -1721,11 +1798,85 @@ mod tests {
         }
     }
     #[test]
+    fn action_and_client_diagnostics_survive_while_connected() {
+        let mut app = fake_client();
+        let events = inject(&mut app, true);
+        let ctx = Context::default();
+        app.poll(&ctx);
+        let status = app.status.clone();
+        let (tx, rx) = mpsc::channel();
+        app.begin_scan(Purpose::Action, rx);
+        tx.send((device::Info::default(), Err("permission refused".into())))
+            .unwrap();
+        events.send(Msg::Log("USB summary".into())).unwrap();
+        events
+            .send(Msg::OutputError("pipe failure".into()))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.status, status);
+        assert_eq!(app.adapter_result, Some(Err("permission refused".into())));
+        assert!(app.log.iter().any(|s| s.contains("USB summary")));
+        assert_eq!(app.output_error.as_deref(), Some("pipe failure"));
+        drop(events);
+        app.poll(&ctx);
+        assert!(app.output_error.is_some());
+    }
+    #[test]
+    fn failed_list_does_not_clear_or_autoselect_cached_peers() {
+        let mut app = fake_client();
+        app.cfg.mac.clear();
+        app.info.adapter = Some(1);
+        app.info.local = "before rename".into();
+        app.info
+            .peers
+            .push(("11:22:33:44:55:66".into(), "old".into()));
+        app.finish_scan(
+            app.discovery(),
+            Some((
+                device::Info {
+                    ready: true,
+                    adapter: Some(1),
+                    local: "after rename".into(),
+                    peers_error: Some("peer query failed".into()),
+                    ..Default::default()
+                },
+                Ok(String::new()),
+            )),
+        );
+        assert_eq!(app.info.peers.len(), 1);
+        assert!(app.cfg.mac.is_empty() && app.error && app.status.contains("peer query failed"));
+        app.finish_scan(
+            app.discovery(),
+            Some((
+                device::Info {
+                    adapter: Some(2),
+                    local: "after rename".into(),
+                    peers_error: Some("different adapter".into()),
+                    ..Default::default()
+                },
+                Ok(String::new()),
+            )),
+        );
+        assert!(app.info.peers.is_empty() && app.error && app.cfg.mac.is_empty());
+        app.finish_scan(
+            app.discovery(),
+            Some((
+                device::Info {
+                    ready: true,
+                    ..Default::default()
+                },
+                Ok(String::new()),
+            )),
+        );
+        assert!(app.info.peers.is_empty() && !app.error);
+    }
+
+    #[test]
     fn adapter_action_blocks_mode_change_until_completion() {
         let mut app = App::from_config(Config::default());
         let ctx = Context::default();
         let (tx, rx) = mpsc::channel();
-        app.begin_scan(rx);
+        app.begin_scan(app.discovery(), rx);
         assert!(!app.can_switch_mode());
         tx.send((device::Info::default(), Ok(String::new())))
             .unwrap();
@@ -1768,12 +1919,27 @@ mod tests {
         tx
     }
     #[test]
+    fn lost_discovery_worker_reports_separately_after_session_start() {
+        let mut app = fake_client();
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        app.begin_scan(app.discovery(), rx);
+        let _events = inject(&mut app, true);
+        app.poll(&ctx);
+        let status = app.status.clone();
+        drop(tx);
+        app.poll(&ctx);
+        assert!(app.active && app.status == status);
+        assert!(matches!(app.adapter_result, Some(Err(ref error)) if error.contains("检测线程")));
+        assert!(app.log.iter().any(|line| line.contains("检测线程")));
+    }
+    #[test]
     fn late_bluetooth_scan_updates_list_without_hiding_auth_failure() {
         let ctx = Context::default();
         for late in [false, true] {
             let mut app = fake_client();
             let (tx, rx) = mpsc::channel();
-            app.begin_scan(rx);
+            app.begin_scan(app.discovery(), rx);
             drop(inject(&mut app, false));
             if late {
                 app.poll(&ctx);
@@ -1795,7 +1961,7 @@ mod tests {
         let ctx = Context::default();
         let events = inject(&mut app, false);
         let (tx, rx) = mpsc::channel();
-        app.begin_scan(rx);
+        app.begin_scan(app.discovery(), rx);
         drop(events);
         app.poll(&ctx);
         tx.send((
@@ -1822,7 +1988,7 @@ mod tests {
             .unwrap();
         app.poll(&ctx);
         console_frame(&mut app, &ctx, vec![]);
-        assert!(app.focus);
+        assert!(app.focus && !app.screen_visible());
         events
             .send(Msg::State(crate::lifecycle::Event {
                 id,
@@ -1833,7 +1999,7 @@ mod tests {
             }))
             .unwrap();
         app.poll(&ctx);
-        console_frame(&mut app, &ctx, vec![]);
+        assert!(app.screen_visible());
         console_frame(&mut app, &ctx, vec![Event::Text("x".into())]);
         assert_eq!(app.job.as_ref().unwrap().tx.snapshot(), b"x");
     }
@@ -1894,6 +2060,41 @@ mod tests {
                 });
             },
         );
+    }
+    #[test]
+    fn disconnected_history_can_scroll_across_blank_pages() {
+        let mut app = fake_client();
+        let events = inject(&mut app, true);
+        let ctx = Context::default();
+        app.poll(&ctx);
+        let text = format!("first{}last", "\r\n".repeat(100));
+        app.vt
+            .feed(text.as_bytes(), &app.job.as_ref().unwrap().tx)
+            .unwrap();
+        drop(events);
+        app.poll(&ctx);
+        assert!(!app.active && app.screen_visible());
+        let pos = pos2(250., 200.);
+        console_frame(&mut app, &ctx, vec![Event::PointerMoved(pos)]);
+        for amount in [320., 800.] {
+            console_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., amount),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            if amount == 320. {
+                assert!(app.vt.contents().is_empty());
+                assert!(app.screen_visible());
+            }
+        }
+        assert!(app.vt.contents().contains("first"));
     }
     #[test]
     fn closing_console_ignores_keys_and_preserves_status() {
@@ -2086,7 +2287,7 @@ mod tests {
     #[test]
     fn bluetooth_worker_loss_releases_refresh() {
         let mut app = App::from_config(Config::default());
-        app.begin_scan(mpsc::channel().1);
+        app.begin_scan(app.discovery(), mpsc::channel().1);
         app.poll(&Context::default());
         assert!(app.scan.is_none() && app.error && app.status.contains("蓝牙检测线程"));
     }
@@ -2303,18 +2504,28 @@ mod tests {
         app.usb_scan = Some(rx);
         app.refresh(&ctx);
         assert!(app.refresh_mode == Refresh::Queued);
-        app.refresh_mode = Refresh::Manual;
-        let board = wireless::tests::test_board();
-        tx.send(Ok(wireless::Scan {
-            partial_error: None,
-            diagnostics: vec![
-                (board.serial.clone(), "selected".into()),
-                ("other".into(), "other".into()),
-            ],
-            boards: vec![board],
-        }))
-        .unwrap();
+        app.discover_usb = |manual| {
+            assert!(manual);
+            let board = wireless::tests::test_board();
+            Ok(wireless::Scan {
+                partial_error: None,
+                diagnostics: vec![
+                    (board.serial.clone(), "selected".into()),
+                    ("other".into(), "other".into()),
+                ],
+                boards: vec![board],
+            })
+        };
+        tx.send(Err(io::Error::other("discarded background result")))
+            .unwrap();
         app.poll_usb(&ctx);
+        assert!(app.refresh_mode == Refresh::Manual && app.usb_scan.is_some());
+        let start = Instant::now();
+        while app.usb_scan.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::yield_now();
+            app.poll_usb(&ctx);
+        }
         assert_eq!(app.status, "selected");
         app.cfg.board = "AABBCCDDEEFF".into();
         app.refresh_mode = Refresh::Manual;

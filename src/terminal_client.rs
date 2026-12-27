@@ -32,6 +32,9 @@ fn client(
     supplied: Option<[u8; 6]>,
     discover: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<SessionRuntime> {
+    // The stdio prefix is part of the caller's input contract, independent
+    // of which transport the desktop configuration selects.
+    let supplied = supplied.map(|pin| crate::parse_pin(&pin)).transpose()?;
     let medium = if cfg.wireless {
         let board = if cfg.board.is_empty() {
             discover()?
@@ -46,8 +49,7 @@ fn client(
         let peer = crate::address(cfg.mac.trim())
             .ok_or_else(|| io::Error::other("请在上位机中选择已配对的蓝牙设备"))?;
         let pin = supplied
-            .or_else(|| cfg.saved_code()?.as_bytes().try_into().ok())
-            .filter(|p| p.iter().all(u8::is_ascii_digit))
+            .or_else(|| crate::parse_pin(cfg.saved_code()?.as_bytes()).ok())
             .ok_or_else(|| io::Error::other("请提供该设备的六位固定码，或在上位机中记住配对码"))?;
         Transport::Bluetooth {
             peer,
@@ -97,6 +99,20 @@ mod tests {
         assert!(client(cfg.clone(), Some(*b"01abc5"), no_scan).is_err());
         cfg.mac = "11:22:33:44:55:66".into();
         assert!(client(cfg, None, no_scan).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_stdio_pin_before_target_lookup() {
+        for wireless in [true, false] {
+            let mut cfg = Config::default();
+            cfg.wireless = wireless;
+            for invalid in [*b"1abc56", *b"00001\n", [0xff; 6]] {
+                let error = client(cfg.clone(), Some(invalid), no_scan)
+                    .err()
+                    .expect("bad prefix accepted");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
     }
 
     #[test]

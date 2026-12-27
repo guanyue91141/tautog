@@ -204,6 +204,8 @@ class Device:
         if len(generation) != 16:
             raise ValueError("Expected V3 generation")
         read_diagnostics(self)
+        self._keep_error = None
+        self._pending = bytearray()
         self._owner = generation + secrets.token_bytes(16)
         try:
             self.command(0x31, 3 if initiator else 4)
@@ -212,15 +214,7 @@ class Device:
             stop = threading.Event()
             self._stop = stop
 
-            def keepalive():
-                while not stop.wait(0.75):
-                    try:
-                        self.command(0x32)
-                    except OSError:
-                        stop.set()
-                        return
-
-            self._keep_thread = threading.Thread(target=keepalive, daemon=True)
+            self._keep_thread = threading.Thread(target=self._renew, args=(stop,), daemon=True)
             self._keep_thread.start()
             self.write(b"S3TX" + self._owner)
             marker = b"S3RX" + self._owner
@@ -234,11 +228,38 @@ class Device:
             self.command(0x35)
             deadline = time.monotonic() + 10
             while self.state() != 5:
-                if stop.wait(0.025) or time.monotonic() >= deadline:
+                stop.wait(0.025)
+                self._check_keep()
+                if time.monotonic() >= deadline:
                     raise TimeoutError("Peer not ready")
+            self._check_keep()
         except Exception:
             self.release(abort=True)
+            self._check_keep()
             raise
+
+    def _renew(self, stop):
+        while not stop.wait(0.75):
+            try:
+                self.command(0x32)
+            except OSError as error:
+                self._keep_error = error
+                stop.set()
+                return
+
+    def _check_keep(self):
+        error = getattr(self, "_keep_error", None)
+        if error is not None:
+            raise OSError("USB KEEP failed: %s" % error) from error
+
+    def _stop_renewal(self):
+        stop = getattr(self, "_stop", None)
+        thread = getattr(self, "_keep_thread", None)
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        self._stop = self._keep_thread = None
 
     def confirm_response(self):
         # A TCP disconnect alone says nothing about delivery of the ACK.
@@ -246,12 +267,17 @@ class Device:
         self.write(frame(b"ACK" + receipt))
         if receive(self) != b"DONE" + receipt:
             raise OSError("Missing receipt confirmation")
+        self._stop_renewal()
+        self._check_keep()
 
     def reply(self, payload):
         self.write(frame(payload))
         ack = receive(self)
         if len(ack) != 19 or not ack.startswith(b"ACK"):
             raise OSError("Missing response acknowledgement")
+        # Do not race KEEP against the initiator closing after DONE.
+        self._stop_renewal()
+        self._check_keep()
         self.write(frame(b"DONE" + ack[3:]))
         # Keep the bridge open until the initiator has had time to read DONE.
         self.wait_peer_close()
@@ -271,15 +297,9 @@ class Device:
         raise TimeoutError("Peer did not close after acknowledgement")
 
     def release(self, abort=False):
-        stop = getattr(self, "_stop", None)
-        thread = getattr(self, "_keep_thread", None)
+        self._stop_renewal()
         owner = getattr(self, "_owner", 0)
-        self._stop = None
-        self._keep_thread = None
-        if stop is not None:
-            stop.set()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+        abort = abort or getattr(self, "_keep_error", None) is not None
         if owner and (self.fd is not None or self.usb):
             try:
                 self.command(0x38 if abort else 0x33)
@@ -336,9 +356,17 @@ class Device:
                 raise
 
     def write(self, data):
+        self._check_keep()
+        try:
+            return self._write(data)
+        finally:
+            self._check_keep()
+
+    def _write(self, data):
         if getattr(self, "fd", None) is not None:
             sent = 0
             while sent < len(data):
+                self._check_keep()
                 block = data[sent:sent + 16384]
                 buf = c.create_string_buffer(block, len(block))
                 n = self._linux_bulk(0x01, buf, 5000)
@@ -348,6 +376,7 @@ class Device:
             return
         sent = 0
         while sent < len(data):
+            self._check_keep()
             block = data[sent:sent + 16384]
             n = U()
             if not self.write_pipe(self.usb, 1, block, len(block), c.byref(n), None):
@@ -360,10 +389,18 @@ class Device:
             sent += n.value
 
     def read(self, count):
+        self._check_keep()
+        try:
+            return self._read(count)
+        finally:
+            self._check_keep()
+
+    def _read(self, count):
         # A USB packet can contain both the end of a header and payload.
         data = getattr(self, "_pending", bytearray())
         deadline = time.monotonic() + 5
         while len(data) < count:
+            self._check_keep()
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("No data")
