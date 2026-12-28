@@ -111,10 +111,12 @@ static size_t fin_at;
 void perf_start(void) { assert(!measuring && !drain_only); measuring=true; }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
-bool schedule_wait(int fd, bool rx, bool tx, bool usb, bool space) {
-    assert(fd==1 && (rx || tx || usb || space));
+void fault_finish(uint8_t r, uint32_t tx, uint32_t rx) {
+    assert(!linked && r==reason && tx<=BRIDGE_BUFFER && rx<=BRIDGE_BUFFER);
+}
+bool schedule_wait(bool usb, bool space) {
     if(bulk && ticks<16) {
-        assert(!rx && !usb && tx && space);
+        assert(!usb && space);
         assert(at==BRIDGE_BUFFER && bt==BRIDGE_BUFFER && !ra && !rb);
     }
     ++waits;

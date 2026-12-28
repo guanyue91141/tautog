@@ -1,4 +1,4 @@
-# ESP32-S2-Mini 双向无线桥 · 固件 0.3.7
+# ESP32-S2-Mini 双向无线桥 · 固件 0.3.8
 
 [返回 Tautog](../README.md) · [桌面程序使用说明](../交付/使用说明.md) · [硬件与链路排查](../交付/硬件与链路排查.md)
 
@@ -49,6 +49,7 @@ with open(os.environ["TAUTOG_PAIR_HEADER"], "x", encoding="ascii") as f:
 pio run
 python tools/test_bridge.py
 python tools/test_session.py
+python tools/test_fault.py
 python tools/test_performance.py
 python tools/test_station.py
 python tools/test_transfer.py
@@ -56,11 +57,11 @@ python tools/test_usb_batch.py
 python tools/package_pair.py
 ```
 
-打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.7.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
+打包脚本生成 `dist/S2-Mini-Bridge-pair-0.3.8.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
 
 ## 烧录两块板
 
-解压刚生成的固件包。A 板使用 `ap` 目录，B 板使用 `station` 目录，每块板都要烧录其目录中的 3 个文件。两端桌面程序使用同一版本，当前为 0.4.3，应用握手 V3.3。
+解压刚生成的固件包。A 板使用 `ap` 目录，B 板使用 `station` 目录，每块板都要烧录其目录中的 3 个文件。两端桌面程序使用同一版本，当前为 0.4.4，应用握手 V3.3。
 
 烧录将覆盖板上原引导程序、分区表与应用，包括原厂 MicroPython。若已有需要保留的程序和数据，先备份整片 Flash。使用独立的 4 MB ROM、2 MB 扩展 RAM 的开发板，避免覆盖正在使用的设备。
 
@@ -125,7 +126,7 @@ sudo python3 tools/bridge.py status
 | expired | 本地占用连续 5 秒未续期，到期只计一次 |
 | usb_full | TCP 收到数据后，本机 USB IN 发送 FIFO 无空间的连续区间 |
 | tcp_wait | 本地 USB 数据发往 TCP 时遇到暂时不可写，直到下一次成功写入的区间 |
-| peak、dma | USB IN FIFO 估算峰值字节数、发送完成次数（含零长度包） |
+| peak、in_done | USB IN FIFO 估算峰值字节数、发送完成次数（含零长度包） |
 | tx、rx | 转发阶段 TCP 发送、接收字节数 |
 | wifi_lost、rssi | Station 断联事件数、最近一次准备 TCP 连接时的 RSSI（dBm），AP 端填 0 |
 | reason、sessions | 最近一次结束原因、进入 ACTIVE 次数 |
@@ -136,9 +137,18 @@ sudo python3 tools/bridge.py status
 
 排查断线时同时记录两板的阶段、代次和 reason。原因 5 表示读到 TCP 对端正常关闭，11 表示检测到套接字错误，包括连接重置和无法继续的收发错误。若关闭时排空超时，原因是 8。同一代保留最先发生的结束原因，重连后仍可查到。
 
-## 0.3.7 性能参数
+### 跨复位的故障快照
 
-升级构建前清理旧的生成文件 sdkconfig.ap、sdkconfig.station，保留 sdkconfig.defaults。CPU 240 MHz，编译优化 -O2，ROM 使用 80 MHz，二级引导请求 QIO。启动时初始化并自检 80 MHz 的扩展 RAM，容量至少 2 MB。从扩展 RAM 一次分配两个 256 KiB 环形缓冲区，合计 512 KiB，重连只重置队列位置。USB DMA 和 USB 收发 FIFO 留在片内 RAM。
+释放 USB 后执行 `python tools/bridge.py fault`。同一台电脑接了两块板时，分别执行 `python tools/bridge.py --index 0 fault` 和 `python tools/bridge.py --index 1 fault`。也可以在上位机无线页面手动刷新。
+
+- 心跳过期、关闭排空超时、USB IN 写入停滞或 TCP 发送停滞时，保存最近一次故障。记录上电时长、原因、最近的控制请求及应答编号、距最后应答的时间、计数器、两侧待发量、片内 RAM 低水位和 USB 重新枚举请求。记录不含业务数据、会话令牌和配对信息。
+- 只在会话释放后写入 ROM 中的 NVS，同一次上电每 60 秒最多尝试一次。saved 表示已写入 ROM。throttled 和 write_error 分别表示限频和写入失败，此时最新快照只在 RAM 中，重启后读取上次写入成功的记录。正常退出不会覆盖故障。
+- 当本地租约满 5 秒未续期、至少 4 秒没有控制应答且 USB 仍挂载并处于唤醒状态时，固件请求一次 USB 重新枚举。电脑上可能看到设备短暂消失。重新识别后再建立会话，未传完的文件需要重新校验和传输。
+- diag 和 perf 的实时计数仍会在复位时清空。快照只覆盖已检测并处理的超时，直接断电或系统完全停转时没有机会保存新记录。
+
+## 0.3.8 性能参数
+
+升级构建前清理旧的生成文件 sdkconfig.ap、sdkconfig.station，保留 sdkconfig.defaults。CPU 240 MHz，编译优化 -O2，ROM 使用 80 MHz，二级引导请求 QIO。启动时初始化并自检 80 MHz 的扩展 RAM，容量至少 2 MB。从扩展 RAM 一次分配两个 256 KiB 环形缓冲区，合计 512 KiB，重连只重置队列位置。USB 端点暂存区和收发 FIFO 留在片内 RAM。
 
 AP 启动时先用 Station 模式被动扫描一次，从 1、6、11 选取主、副信道邻近信号加权得分最低的信道，全平或扫描失败时采用 6，驱动初始化失效则按系统错误处理。启动会多花约 1 至 2 秒，连接期间保持信道。
 
@@ -161,9 +171,9 @@ python tools/duplex.py --bytes 52428800 --batch 16384
 - channel、rssi 是采样时的信道和对端信号强度（dBm，0 表示无读数）。末次采样如果对端已断开，信号可能为 0。
 - mean_in 是本次转发期间提交并成功完成的非空 USB IN 传输的平均字节数，completions 是对应次数。同步、在途、失败和零长度包均排除。无有效样本时两项均为 0。时长、完成次数和等待时间显示低 32 位，平均长度按全会话累计值计算。tcp_wait_ms 是 TCP 发送受阻累计毫秒数，fifo、batch 为 USB IN 队列与批量上限（B）。
 
-## 0.3.7 的批量传输
+## 0.3.8 的批量传输
 
-USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 DMA 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 256 KiB。每次转发最多 8192 B，小包立即转发。一个方向暂时写不动时继续缓存到该方向队列满，另一个方向仍可传输。收到 TCP 正常关闭通知后先送完已接收的数据。转发阶段等待 TCP 就绪或 USB 完成通知，请求 1 ms 超时，当前 ESP-IDF 在纯 TCP 等待超时时预留两个节拍。USB 通知或 TCP 就绪可提前唤醒。
+USB Full Speed 单包最大 64 字节。发往电脑时，TinyUSB 使用 2048 字节 IN 暂存区，一次最多提交 32 个包。数据不足时直接发送，队列在整包边界排空时由驱动追加零长度包。电脑向板卡发送的方向仍按 64 字节接收。收发 FIFO 各 8192 B，双向桥接缓冲各 256 KiB。每次转发最多 8192 B，小包立即转发。一个方向暂时写不动时继续缓存到该方向队列满，另一个方向仍可传输。收到 TCP 正常关闭通知后先送完已接收的数据。USB 控制和批量收发统一走 DWC2 Slave/IRQ 模式。转发无进展时最多等待一个 1 ms 节拍，再尝试非阻塞 TCP 收发。有 USB 数据或空间可用时，TinyUSB 任务可通过专用任务通知提前唤醒转发任务。
 
 Windows 和 Linux 无线终端各预提交两次 4096 字节读取，按提交顺序消费实际收到的字节。短包可提前完成读取，零长度包不会关闭终端。两端应用的发送分块参数保持独立。
 

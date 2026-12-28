@@ -39,46 +39,37 @@ static uint64_t idle_time(void){return idle;}
 #define heap_caps_get_minimum_free_size(caps) (50000+(caps))
 #define heap_caps_get_largest_free_block(caps) (30000+(caps))
 #define heap_caps_get_total_size(caps) ((caps)==8 ? 2097152 : 0)
-#define LWIP_NETCONN_SEM_PER_THREAD 1
+#define CONFIG_FREERTOS_HZ 1000
 #define CONFIG_FREERTOS_UNICORE 1
-typedef unsigned fd_set;
-#define FD_SETSIZE 32
-#define FD_SET(i,p) (*(p)|=1u<<(i))
-#define FD_ZERO(p) (*(p)=0)
-#define FD_ISSET(i,p) (*(p)&(1u<<(i)))
-struct timeval { int tv_usec; };
-static unsigned delays, signals, polls, usb_in, space, mode;
-#define vTaskDelay(n) (delays+=(n))
-typedef unsigned *SemaphoreHandle_t;
-typedef SemaphoreHandle_t sys_sem_t;
-static unsigned ready;
-static sys_sem_t sem=&ready;
-static sys_sem_t *sys_thread_sem_get(void){return &sem;}
-static int xSemaphoreGive(sys_sem_t s){signals++;*s=1;return 1;}
-static int xSemaphoreTake(sys_sem_t s, unsigned wait){
-    if(wait && !*s) idle+=1000;
-    int ret=*s;*s=0;return ret;
-}
+#define pdTRUE 1
+typedef unsigned *TaskHandle_t;
+static unsigned pending, signals, waits, usb_in, space, mode, delays;
+static void vTaskDelay(unsigned n){assert(n==1);++delays;idle+=1000;}
+static TaskHandle_t xTaskGetCurrentTaskHandle(void){return &pending;}
 void schedule_wake(void);
+static void xTaskNotifyGive(TaskHandle_t t){
+    assert(t==&pending && !pending);
+    ++pending;
+    ++signals;
+}
+static unsigned ulTaskNotifyTake(int clear, unsigned wait){
+    assert(clear && wait<=1);
+    if(wait) {
+        ++waits;
+        if(mode==1){schedule_wake();schedule_wake();}
+        if(!pending && mode!=4) idle+=1000;
+        ++ticks;
+    }
+    unsigned n=pending;
+    pending=0;
+    if(wait && mode==2) schedule_wake(); // after timeout
+    return n;
+}
 static unsigned tud_printer_read_available(void){
-    if(mode==3) schedule_wake();
+    if(mode==3) schedule_wake(); // between arm and FIFO check
     return usb_in;
 }
 #define tud_printer_write_available() space
-static int lwip_select(int n, fd_set *rd, fd_set *wr, void *err, struct timeval *tv){
-    assert(n==8 && !err && tv->tv_usec==1000);
-    polls++;
-    if(mode==1){
-        assert(!FD_ISSET(7,rd) && FD_ISSET(7,wr));
-        schedule_wake(); schedule_wake();
-        return 1;
-    }
-    assert(FD_ISSET(7,rd) && !FD_ISSET(7,wr));
-    if(mode==2) return -1;
-    ticks++;
-    if(mode==4) return 1; // crosses tick without running idle
-    idle+=1000;return 1;
-}
 typedef int xfer_result_t;
 #define XFER_RESULT_SUCCESS 0
 static bool reject;
@@ -93,29 +84,25 @@ test = r"""
 static void submit(uint16_t n){assert(__wrap_usbd_edpt_xfer(0,0x81,NULL,n,false));}
 static void complete(unsigned n){assert(__wrap_printerd_xfer_cb(0,0x81,0,n));}
 int main(void){
-    assert(schedule_wait(32,true,false,true,false));
-    assert(delays==1);
     schedule_wake();
     usb_in=1;
-    assert(!schedule_wait(7,true,false,true,false));
+    assert(!schedule_wait(true,false));
     usb_in=0; space=1;
-    assert(!schedule_wait(7,false,true,false,true));
-    assert(!polls && !signals);
+    assert(!schedule_wait(false,true));
+    assert(!waits && !signals && !waiting);
     space=0; mode=1;
-    assert(!schedule_wait(7,false,true,false,true));
-    assert(polls==1 && signals==1 && !ready);
+    assert(!schedule_wait(false,true));
+    assert(waits==1 && signals==1 && !pending && !waiting);
     mode=3; usb_in=1;
-    assert(!schedule_wait(7,true,false,true,false));
-    assert(polls==1 && signals==2 && !ready);
-    usb_in=0;
-    mode=0; assert(schedule_wait(7,false,false,true,true));
-    assert(polls==1);
-    mode=2; assert(schedule_wait(7,true,false,true,false));
-    assert(delays==2 && !waiting);
-    mode=4; assert(!schedule_wait(7,true,false,true,false));
+    assert(!schedule_wait(true,false));
+    assert(waits==1 && signals==2 && !pending && !waiting);
+    usb_in=0; mode=2;
+    assert(schedule_wait(true,true));
+    assert(waits==2 && signals==3 && !pending && !waiting);
+    mode=4; assert(!schedule_wait(true,false));
     mode=0;
-    for(int i=0;i<100;i++)
-        for(int ms=0;ms<4;ms++) assert(schedule_wait(7,true,false,true,false));
+    for(int i=0;i<1000;i++) assert(schedule_wait(false,false));
+    assert(!pending && !waiting && signals==3 && waits==3 && delays==1000);
     perf_t out;
     perf_read((uint8_t*)&out);
     assert(!memcmp(out.magic,"PF03",4) && !out.cpu_mhz);
@@ -165,4 +152,4 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=stubs + body("schedule.c") + body("performance.c") + "\nbool __real_usbd_edpt_xfer" +
                          body("main.c").split("bool __real_usbd_edpt_xfer", 1)[1] + test, text=True, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
-    print("USB/TCP readiness, coalescing, fallback and PERF3 counters OK")
+    print("USB task notifications, coalescing, timeout races and PERF3 counters OK")

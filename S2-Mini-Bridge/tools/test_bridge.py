@@ -118,11 +118,37 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.performance(dev)
 
+    def test_fault_snapshot(self):
+        dev = Mock()
+        dev.request.return_value = b"UF03" + bytes(60)
+        self.assertEqual(bridge.fault(dev), "No fault recorded")
+        dev.request.assert_called_once_with(0xc1, 0x3a, length=64)
+        dev.request.return_value = b"UF03" + bytes(56) + struct.pack("<I", 4)
+        self.assertIn("read failed", bridge.fault(dev))
+        fields = [7, 3, 99, 55, 50, 4950, 11, 987, 654, 262144, 123, 700000, 82000, 1, 1]
+        for storage, label in enumerate(("saved", "write_error", "throttled"), 1):
+            dev.request.return_value = b"UF03" + struct.pack("<15I", *fields[:14], storage)
+            msg = bridge.fault(dev)
+            for part in (label, "reason=3", "setup=0x37", "ack=0x32", "pending_tcp=262144",
+                         "pending_usb=123", "in_done=700000", "reenumeration_requested=1"):
+                self.assertIn(part, msg)
+        for index, bad in ((1, 5), (1, 9), (3, 256), (4, 256), (9, 262145),
+                           (10, 262145), (13, 2), (14, 4), (14, 0)):
+            values = fields.copy()
+            values[index] = bad
+            dev.request.return_value = b"UF03" + struct.pack("<15I", *values)
+            with self.assertRaises(ValueError):
+                bridge.fault(dev)
+        for bad in (bytes(64), b"UF03", b"UF03" + bytes(61)):
+            dev.request.return_value = bad
+            with self.assertRaises(ValueError):
+                bridge.fault(dev)
+
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.7", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.8", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.7 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.3.8 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 in_done=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad

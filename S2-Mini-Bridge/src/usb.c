@@ -78,6 +78,8 @@ void tud_printer_soft_reset_cb(uint8_t itf)
 bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_request_t const *r)
 {
     static uint8_t payload[64];
+    if (stage == CONTROL_STAGE_SETUP || stage == CONTROL_STAGE_ACK)
+        fault_control(r->bRequest, stage == CONTROL_STAGE_ACK);
     if (stage == CONTROL_STAGE_ACK) {
         memset(payload, 0, sizeof(payload));
         return true;
@@ -114,6 +116,8 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
         diag_read(payload);
     } else if (r->bRequest == PERF3 && r->wLength == 64) {
         perf_read(payload);
+    } else if (r->bRequest == FAULT3 && r->wLength == 64) {
+        fault_read(payload);
     } else {
         if (!session_reply(r->bRequest, payload, r->wLength)) return false;
         if (r->bRequest == STATUS3) memcpy(payload+4, mac, 6);

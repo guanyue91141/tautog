@@ -2,10 +2,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { STATUS3=0x30, CLAIM3, KEEP3, CLOSE3, DIAG3, READY3, GRANT3, STATE3, ABORT3, PERF3 };
+enum { STATUS3=0x30, CLAIM3, KEEP3, CLOSE3, DIAG3, READY3, GRANT3, STATE3, ABORT3, PERF3, FAULT3 };
 enum { S3_DOWN, S3_ONLINE, S3_CLAIMED, S3_SYNCED, S3_READY, S3_ACTIVE, S3_CLOSING, S3_DRAINING };
 enum { END_NONE, END_CLOSE, END_ABORT, END_EXPIRED, END_RESET, END_TCP, END_ROLE, END_USB, END_DRAIN_TIMEOUT, END_USB_STALL, END_TCP_STALL, END_TCP_ERROR };
-enum { LINKS, EXPIRED, USB_FULL, TCP_WAIT, USB_PEAK, DMA_DONE, TCP_TX, TCP_RX,
+enum { LINKS, EXPIRED, USB_FULL, TCP_WAIT, USB_PEAK, IN_DONE, TCP_TX, TCP_RX,
        WIFI_LOST, LAST_REASON, RSSI, SESSIONS };
 typedef struct { uint8_t token[32], phase, role; } snapshot_t;
 
@@ -14,7 +14,11 @@ typedef struct {
     uint8_t tx[BRIDGE_BUFFER], rx[BRIDGE_BUFFER];
 } bridge_buffers_t;
 void schedule_wake(void);
-bool schedule_wait(int fd, bool want_rx, bool want_tx, bool want_usb, bool want_space);
+bool schedule_wait(bool want_usb, bool want_space);
+void fault_init(void);
+void fault_control(uint8_t op, bool ack);
+void fault_read(uint8_t *data);
+void fault_finish(uint8_t reason, uint32_t tx_pending, uint32_t rx_pending);
 void perf_start(void);
 void perf_sample(bool final);
 void perf_wait(bool waiting);

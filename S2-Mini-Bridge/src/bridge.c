@@ -63,7 +63,7 @@ static bool tcp_alive(int n)
     return false;
 }
 
-// An endpoint may still complete an old DMA after FIFO clear. The host
+// An endpoint may still complete an old transfer after FIFO clear. The host
 // waits for an echo of its fresh token before it can send S3_READY on EP0.
 typedef struct {
     uint8_t window[36], reply[36], peer;
@@ -178,7 +178,7 @@ static bool healthy(progress_t *watch, int fd, bool stalled, uint8_t reason, boo
 }
 
 // Only the bridge task touches the queues. Expose contiguous spans directly
-// to TinyUSB's FIFO API and lwIP. The USB DMA staging buffers stay internal.
+// to TinyUSB's FIFO API and lwIP. The USB endpoint staging buffers stay internal.
 typedef struct {
     uint8_t *data;
     size_t head, used;
@@ -327,8 +327,7 @@ bool transfer(int fd, bridge_buffers_t *buffers)
             slice = xTaskGetTickCount();
             bytes = 0;
         } else if (!progressed) {
-            if (schedule_wait(fd, !peer_eof && !draining && rx.used < BRIDGE_BUFFER,
-                              !peer_eof && tx.used, !peer_eof && tx.used < BRIDGE_BUFFER,
+            if (schedule_wait(!peer_eof && tx.used < BRIDGE_BUFFER,
                               !draining && rx.used)) {
                 slice = xTaskGetTickCount();
                 bytes = 0;
@@ -338,5 +337,6 @@ bool transfer(int fd, bridge_buffers_t *buffers)
     if (measuring) perf_sample(true);
     uint8_t reason = session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
     report_link(NULL, NULL);
+    fault_finish(reason, tx.used, rx.used);
     return reason == END_CLOSE;
 }

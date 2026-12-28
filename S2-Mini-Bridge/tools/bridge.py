@@ -20,7 +20,7 @@ import uuid
 if os.name == "posix":
     import fcntl
 
-FIRMWARE = b"0.3.7"
+FIRMWARE = b"0.3.8"
 GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
 P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
 HEADER = struct.Struct("<4sI32s")
@@ -464,8 +464,27 @@ def diagnostics(dev):
     links, expired, full, wait = struct.unpack("<4I", data[16:32])
     return ("firmware=%s links=%d expired=%d usb_full=%d tcp_wait=%d" %
             (FIRMWARE.decode("ascii"), links, expired, full, wait) +
-            " peak=%d dma=%d tx=%d rx=%d wifi_lost=%d reason=%d rssi=%d sessions=%d" %
+            " peak=%d in_done=%d tx=%d rx=%d wifi_lost=%d reason=%d rssi=%d sessions=%d" %
             struct.unpack("<6IiI", data[32:]))
+
+
+def fault(dev):
+    data = dev.request(0xc1, 0x3a, length=64)
+    if len(data) != 64 or data[:4] != b"UF03":
+        raise ValueError("Invalid FAULT3 snapshot")
+    (number, reason, ms, setup, ack, age, acks, tx, rx, pending_tcp, pending_usb,
+     done, minimum, reconnect, storage) = struct.unpack("<15I", data[4:])
+    if storage in (0, 4) and not any(data[4:60]):
+        return "No fault recorded" if storage == 0 else "Fault record read failed"
+    if (storage not in (1, 2, 3) or reason not in (3, 8, 9, 10) or
+            max(setup, ack) > 255 or max(pending_usb, pending_tcp) > 262144 or
+            reconnect > 1 or (reconnect and reason != 3)):
+        raise ValueError("Invalid FAULT3 counters")
+    result = ("saved", "write_error", "throttled")[storage - 1]
+    return (f"fault={number} storage={result} reason={reason} uptime_ms={ms} "
+            f"setup=0x{setup:02x} ack=0x{ack:02x} ack_age_ms={age} acks={acks} "
+            f"tx={tx} rx={rx} pending_tcp={pending_tcp} pending_usb={pending_usb} "
+            f"in_done={done} internal_min={minimum} reenumeration_requested={reconnect}")
 
 
 def performance(dev):
@@ -489,7 +508,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", type=int, default=0)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "status", "diag", "perf", "recv", "echo"):
+    for name in ("list", "status", "diag", "perf", "fault", "recv", "echo"):
         sub.add_parser(name)
     sub.add_parser("send").add_argument("text")
     sub.add_parser("bench").add_argument("size", type=int, nargs="?", default=1048576)
@@ -522,11 +541,14 @@ def main():
             raise ValueError("Unsupported firmware")
         if role > 1 or not busy <= link <= 1:
             raise ValueError("Invalid wireless bridge status")
-        if args.cmd in ("status", "diag", "perf"):
+        if args.cmd in ("status", "diag", "perf", "fault"):
             print("AP" if role else "Station", status[4:10].hex().upper(),
                   "TCP:", bool(link), "In use:", bool(busy))
             if args.cmd == "diag":
                 print(diagnostics(dev))
+            elif args.cmd == "fault":
+                read_diagnostics(dev)
+                print(fault(dev))
             elif args.cmd == "perf":
                 read_diagnostics(dev)
                 print(performance(dev))

@@ -44,7 +44,7 @@ def validate(role, secrets):
     config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
     for key, value in {
         "ESP_DEFAULT_CPU_FREQ_MHZ": 240, "COMPILER_OPTIMIZATION_PERF": 1,
-        "TINYUSB_MODE_DMA": 1, "LWIP_WND_SCALE": 1, "LWIP_TCP_RCV_SCALE": 1,
+        "TINYUSB_MODE_SLAVE": 1, "LWIP_WND_SCALE": 1, "LWIP_TCP_RCV_SCALE": 1,
         "LWIP_TCP_SND_BUF_DEFAULT": 32768, "LWIP_TCP_WND_DEFAULT": 65536,
         "LWIP_TCP_RECVMBOX_SIZE": 48,
         "LWIP_TCP_MSS": 1440, "LWIP_TCP_OVERSIZE_MSS": 1, "LWIP_SO_LINGER": 1,
@@ -59,6 +59,8 @@ def validate(role, secrets):
     }.items():
         if f"#define CONFIG_{key} {value}" not in config:
             raise ValueError(f"{role}: stale CONFIG_{key}, rebuild in a clean directory")
+    if "#define CONFIG_TINYUSB_MODE_DMA 1" in config:
+        raise ValueError(f"{role}: unexpected DWC2 buffer DMA")
     if "#define CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE 1" in config:
         raise ValueError(f"{role}: unexpected station power-saving mode")
     if "#define CONFIG_SPIRAM_IGNORE_NOTFOUND 1" in config:

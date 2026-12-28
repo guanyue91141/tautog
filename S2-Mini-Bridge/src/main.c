@@ -3,6 +3,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
+#include "nvs_flash.h"
 #include "lwip/sockets.h"
 #include "tusb.h"
 #include "bridge.h"
@@ -18,7 +19,7 @@ void tud_printer_rx_cb(uint8_t itf)
 
 void tud_printer_tx_complete_cb(uint8_t itf)
 {
-    diag_add(DMA_DONE, 1);
+    diag_add(IN_DONE, 1);
     (void)itf;
     schedule_wake();
 }
@@ -44,6 +45,8 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_psram_get_size() >= 2 * 1024 * 1024 ? ESP_OK : ESP_ERR_INVALID_SIZE);
     bridge_buffers_t *buffers = heap_caps_malloc(sizeof(*buffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(buffers ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(nvs_flash_init());
+    fault_init();
     usb_start();
     radio_start();
     BaseType_t ok = xTaskCreate(bridge, "bridge", 6144, buffers, 5, NULL);

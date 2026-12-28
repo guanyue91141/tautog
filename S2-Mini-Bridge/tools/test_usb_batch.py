@@ -143,7 +143,7 @@ int main(void) {
         }
     }
     assert(max==2048 && cases==1081344);
-    printf("Serialized TinyUSB FIFO boundaries %u, max DMA prefix %u\n",cases,max);
+    printf("Serialized TinyUSB FIFO boundaries %u, max IN prefix %u\n",cases,max);
 }''', encoding='ascii')
     cmd=['gcc','-std=c11','-O2',f'-I{a}',f'-I{tiny}',str(a/'check.c'),str(tiny/'common/tusb_fifo.c'),'-o',str(a/'check.exe')]
     subprocess.run(cmd,check=True)

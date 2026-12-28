@@ -18,8 +18,10 @@ stubs = r"""
 #include <stdbool.h>
 #include <string.h>
 void schedule_wake(void){}
+void fault_control(uint8_t op, bool ack){(void)op; (void)ack;}
+void fault_read(uint8_t *data){memcpy(data,"UF03",4);}
 void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
-#define BRIDGE_VERSION "0.3.7"
+#define BRIDGE_VERSION "0.3.8"
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
@@ -144,6 +146,8 @@ int main(void){
         report_link(NULL,NULL);
         assert(query(STATUS3,0,26) && !reply_copy[2] && !reply_copy[3]);
     }
+    assert(query(FAULT3,0,64) && !memcmp(reply_copy,"UF03",4));
+    assert(!query(FAULT3,0,63) && !query(FAULT3,1,64) && !cmd(FAULT3));
     assert(query(PERF3,0,64) && !memcmp(reply_copy,"PF03",4));
     assert(!query(PERF3,0,63) && !query(PERF3,1,64));
     assert(query(DIAG3,0,64) && !strcmp((char*)reply_copy,BRIDGE_VERSION));

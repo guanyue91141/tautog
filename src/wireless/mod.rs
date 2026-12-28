@@ -86,7 +86,7 @@ impl Board {
 }
 
 // Only opening the OS handle is repeatable. A background scan holds it
-// for STATUS + DIAG. Never replay a control transfer or change targets.
+// for STATUS + DIAG and, on manual refresh, FAULT. Never replay a control transfer or change targets.
 fn open_for_session<T>(
     mut open: impl FnMut() -> io::Result<T>,
     check: impl Fn() -> io::Result<()>,
@@ -123,7 +123,7 @@ fn devices(
             open_for_session(
                 open,
                 &check,
-                Duration::from_millis(2 * crate::lifecycle::CONTROL_MS as u64 + 250),
+                Duration::from_millis(3 * crate::lifecycle::CONTROL_MS as u64 + 250),
             )?
         } else {
             open()?
@@ -213,11 +213,58 @@ fn read_diagnostics(dev: &dyn Usb) -> io::Result<[u8; 64]> {
 }
 
 #[cfg(any(feature = "gui", test))]
+fn fault_summary(data: &[u8; 64]) -> io::Result<String> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "无效的 S2 故障快照");
+    let field = |n: usize| u32::from_le_bytes(data[4 * n..4 * n + 4].try_into().unwrap());
+    if &data[..4] != b"UF03" {
+        return Err(invalid());
+    }
+    let storage = match field(15) {
+        0 if data[4..60].iter().all(|&x| x == 0) => return Ok("无故障快照".into()),
+        1 => "已存入 ROM",
+        2 => "ROM 写入失败，仅存于 RAM",
+        3 => "写入限频，仅存于 RAM",
+        4 if data[4..60].iter().all(|&x| x == 0) => return Ok("故障快照读取失败".into()),
+        _ => return Err(invalid()),
+    };
+    if !matches!(field(2), 3 | 8..=10)
+        || field(4) > 255
+        || field(5) > 255
+        || field(14) > 1
+        || field(10) > 262144
+        || field(11) > 262144
+        || (field(14) == 1 && field(2) != 3)
+    {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "故障快照 #{}（{}）· 上电后 {} ms，{}，最近 SETUP/ACK 0x{:02x}/0x{:02x}，距应答 {} ms，USB 重新枚举{}，TCP 发/收 {}/{} B，待发 TCP/USB {}/{} B，片内 RAM 最低剩余 {} B",
+        field(1),
+        storage,
+        field(3),
+        end_reason(field(2))?,
+        field(4),
+        field(5),
+        field(6),
+        if field(14) == 1 {
+            "已请求"
+        } else {
+            "未请求"
+        },
+        field(8),
+        field(9),
+        field(10),
+        field(11),
+        field(13)
+    ))
+}
+
+#[cfg(any(feature = "gui", test))]
 fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
     let data = read_diagnostics(dev)?;
     let count = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     Ok(format!(
-        "固件 {FIRMWARE} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，DMA 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，最近结束原因 {}（{}），STA RSSI {}，会话 {}",
+        "固件 {FIRMWARE} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，USB IN 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，最近结束原因 {}（{}），STA RSSI {}，会话 {}",
         count(16),
         count(20),
         count(24),
@@ -252,7 +299,10 @@ fn scan_devices<D: Usb>(
         // Never promote a failed diagnostic to a ready board on the next poll.
         match item.and_then(|(board, dev)| {
             let summary = if manual {
-                Some(diagnostic_summary(&dev)?)
+                let summary = diagnostic_summary(&dev)?;
+                let mut fault = [0; 64];
+                dev.control_exact(0x3a, 0, &mut fault)?;
+                Some(format!("{summary} · {}", fault_summary(&fault)?))
             } else {
                 read_diagnostics(&dev)?;
                 None
@@ -1202,6 +1252,51 @@ pub mod tests {
     }
 
     #[test]
+    fn fault_snapshot_is_strict_and_separate_from_live_status() {
+        let mut f = [0_u8; 64];
+        assert!(fault_summary(&f).is_err());
+        f[..4].copy_from_slice(b"UF03");
+        assert_eq!(fault_summary(&f).unwrap(), "无故障快照");
+        f[60] = 4;
+        assert!(fault_summary(&f).unwrap().contains("读取失败"));
+        for (i, v) in [
+            7u32, 3, 99, 55, 50, 4950, 11, 987, 654, 262144, 123, 700000, 82000, 1, 1,
+        ]
+        .iter()
+        .enumerate()
+        {
+            f[4 * i + 4..4 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let msg = fault_summary(&f).unwrap();
+        for part in [
+            "#7",
+            "已存入 ROM",
+            "心跳过期",
+            "0x37/0x32",
+            "4950 ms",
+            "987/654 B",
+            "262144/123 B",
+            "82000 B",
+        ] {
+            assert!(msg.contains(part), "{msg}");
+        }
+        for (i, v) in [
+            (2, 5u32),
+            (4, 256),
+            (5, 256),
+            (10, 262145),
+            (11, 262145),
+            (14, 2),
+            (15, 5),
+            (15, 0),
+        ] {
+            let mut bad = f;
+            bad[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            assert!(fault_summary(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn diagnostics_decode_little_endian_and_reject_bad_versions() {
         struct Diagnostic([u8; 64]);
         impl Usb for Diagnostic {
@@ -1219,7 +1314,7 @@ pub mod tests {
         }
         let mut data = [0; 64];
         assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let version = b"0.3.7"; // DIAG from the shipping S2 pair, independent of Cargo.
+        let version = b"0.3.8"; // DIAG from the shipping S2 pair, independent of Cargo.
         data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
         data[20] = 3;
