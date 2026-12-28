@@ -1,6 +1,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
+#include "esp_system.h"
+#include "esp_task_wdt.h"
+#include "soc/rtc_cntl_reg.h"
+#include "soc/soc.h"
+#include "device/usbd_pvt.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
 #include "nvs_flash.h"
@@ -24,10 +29,37 @@ void tud_printer_tx_complete_cb(uint8_t itf)
     schedule_wake();
 }
 
+// Run restart outside the control callback, after the host received its ACK.
+static TaskHandle_t supervisor;
+static esp_task_wdt_user_handle_t usb_watch;
+
+void maintenance_request(uint8_t op)
+{
+    xTaskNotify(supervisor, op, eSetValueWithOverwrite);
+}
+
+static void usb_progress(void *unused)
+{
+    (void)unused;
+    ESP_ERROR_CHECK(esp_task_wdt_reset_user(usb_watch));
+}
+
+void watchdog_progress(void)
+{
+    static TickType_t last;
+    TickType_t now = xTaskGetTickCount();
+    if ((TickType_t)(now - last) >= pdMS_TO_TICKS(500)) {
+        ESP_ERROR_CHECK(esp_task_wdt_reset());
+        last = now;
+    }
+}
+
 static void bridge(void *arg)
 {
     bridge_buffers_t *buffers = arg;
+    ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
     for (;;) {
+        watchdog_progress();
         if (tud_mounted() && !tud_suspended()) {
             int fd = peer_socket();
             if (fd >= 0) {
@@ -47,20 +79,40 @@ void app_main(void)
     ESP_ERROR_CHECK(buffers ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(nvs_flash_init());
     fault_init();
+    supervisor = xTaskGetCurrentTaskHandle();
     usb_start();
     radio_start();
+    // Keep the idle-task check and allow for bounded TCP connect/handshake time.
+    esp_task_wdt_config_t wdt = {.timeout_ms = 12000, .idle_core_mask = 1,
+                                .trigger_panic = true};
+    ESP_ERROR_CHECK(esp_task_wdt_reconfigure(&wdt));
+    ESP_ERROR_CHECK(esp_task_wdt_add_user("TinyUSB", &usb_watch));
     BaseType_t ok = xTaskCreate(bridge, "bridge", 6144, buffers, 5, NULL);
     ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    for (;;) {
+        // A quiet/disconnected bus is healthy if TinyUSB processes this event.
+        usbd_defer_func(usb_progress, NULL, false);
+        uint32_t op = 0;
+        if (xTaskNotifyWait(0, UINT32_MAX, &op, pdMS_TO_TICKS(1000)) == pdTRUE &&
+            (op == REBOOT3 || op == BOOTLOADER3)) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            tud_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(200));
+            if (op == BOOTLOADER3)
+                REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+            esp_restart();
+        }
+    }
 }
 
 // EP 0x81 has at most one outstanding transfer. Mark ownership before
 // submission because completion can preempt the submitting task.
-bool __real_usbd_edpt_xfer(uint8_t, uint8_t, uint8_t *, uint16_t, bool);
-bool __wrap_usbd_edpt_xfer(uint8_t port, uint8_t ep, uint8_t *buf, uint16_t len, bool is_isr)
+bool __real_usbd_edpt_xfer_fifo(uint8_t, uint8_t, tu_fifo_t *, uint16_t, bool);
+bool __wrap_usbd_edpt_xfer_fifo(uint8_t port, uint8_t ep, tu_fifo_t *buf, uint16_t len, bool is_isr)
 {
     bool tracked = ep == 0x81 && len;
     if (tracked) perf_submit();
-    bool accepted = __real_usbd_edpt_xfer(port, ep, buf, len, is_isr);
+    bool accepted = __real_usbd_edpt_xfer_fifo(port, ep, buf, len, is_isr);
     if (tracked && !accepted) perf_complete(0);
     return accepted;
 }

@@ -4,6 +4,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
+#include "esp_system.h"
 #include "tusb.h"
 #include "bridge.h"
 
@@ -22,13 +23,16 @@ static portMUX_TYPE fault_guard = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t setup_op, ack_op, ack_count;
 static int64_t ack_us, next_save_us;
 
-static bool timeout_reason(uint32_t reason)
+// These codes belong only to FAULT, never to the live session state.
+enum { TASK_WDT_RESET = 12, INT_WDT_RESET, OTHER_WDT_RESET, PANIC_RESET, BROWNOUT_RESET };
+
+static bool transfer_fault(uint32_t reason)
 {
-    return reason == END_EXPIRED || reason == END_DRAIN_TIMEOUT ||
+    return reason == END_ABORT || reason == END_TCP_ERROR || reason == END_EXPIRED || reason == END_DRAIN_TIMEOUT ||
            reason == END_USB_STALL || reason == END_TCP_STALL;
 }
 
-void fault_init(void)
+static void load_fault(void)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open("s2_fault", NVS_READONLY, &h);
@@ -41,7 +45,9 @@ void fault_init(void)
         if (err == ESP_ERR_NVS_NOT_FOUND) return;
         if (err == ESP_OK && len == sizeof(saved) && saved.storage == SAVED &&
             !memcmp(saved.magic, record.magic, sizeof(record.magic)) &&
-            timeout_reason(saved.reason) && saved.setup <= UINT8_MAX && saved.ack <= UINT8_MAX &&
+            (transfer_fault(saved.reason) ||
+             (saved.reason >= TASK_WDT_RESET && saved.reason <= BROWNOUT_RESET)) &&
+            saved.setup <= UINT8_MAX && saved.ack <= UINT8_MAX &&
             saved.tx_pending <= BRIDGE_BUFFER && saved.rx_pending <= BRIDGE_BUFFER &&
             (!saved.reconnect || (saved.reconnect == 1 && saved.reason == END_EXPIRED))) {
             record = saved;
@@ -81,9 +87,30 @@ static bool save_fault(const fault_t *fault)
     return ok;
 }
 
+// Persist the reset cause on the next boot, never write NVS from the panic handler.
+// A normal boot or requested restart leaves the previous fault intact.
+void fault_init(void)
+{
+    load_fault();
+    uint32_t reason;
+    switch (esp_reset_reason()) {
+    case ESP_RST_TASK_WDT: reason = TASK_WDT_RESET; break;
+    case ESP_RST_INT_WDT: reason = INT_WDT_RESET; break;
+    case ESP_RST_WDT: reason = OTHER_WDT_RESET; break;
+    case ESP_RST_PANIC: reason = PANIC_RESET; break;
+    case ESP_RST_BROWNOUT: reason = BROWNOUT_RESET; break;
+    default: return;
+    }
+    fault_t f = {.magic = "UF03", .number = record.number + 1, .reason = reason,
+                 .storage = SAVED};
+    if (!save_fault(&f)) f.storage = WRITE_ERROR;
+    record = f;
+    next_save_us = esp_timer_get_time() + 60000000;
+}
+
 void fault_finish(uint8_t reason, uint32_t tx_pending, uint32_t rx_pending)
 {
-    if (!timeout_reason(reason)) return;
+    if (!transfer_fault(reason)) return;
 
     uint32_t diag[16];
     diag_read((uint8_t *)diag);

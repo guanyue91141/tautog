@@ -9,6 +9,9 @@ body = (src / "fault.c").read_text(encoding="utf8").split('#include "bridge.h"',
 stubs = r"""
 #include <string.h>
 #include <assert.h>
+enum { ESP_RST_POWERON, ESP_RST_TASK_WDT, ESP_RST_INT_WDT, ESP_RST_WDT, ESP_RST_PANIC, ESP_RST_BROWNOUT };
+static int reset;
+static int esp_reset_reason(void) { return reset; }
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
 #define ESP_OK 0
@@ -79,7 +82,7 @@ int main(void){
     reboot();
     assert(record.storage==EMPTY && !writes);
     for(int i=0;i<12;i++){
-        if(i!=3 && (i<8 || i>10))fault_finish(i,0,0);
+        if(i!=2 && i!=3 && i<8)fault_finish(i,0,0);
     }
     assert(!writes && !disconnects);
     us=1000000;
@@ -139,6 +142,20 @@ int main(void){
     rom[0]='Z';
     reboot();
     assert(record.storage==READ_ERROR && !record.number);
+    for(reset=ESP_RST_TASK_WDT;reset<=ESP_RST_BROWNOUT;reset++){
+        reboot();
+        assert(record.storage==SAVED && record.reason==(unsigned)(reset+11));
+        assert(record.uptime_ms==0 && !record.sent && !record.reconnect);
+    }
+    reset=ESP_RST_POWERON;
+    reboot();
+    assert(record.storage==SAVED && record.reason==BROWNOUT_RESET);
+    fault_finish(END_ABORT,600,0);
+    reboot();
+    assert(record.reason==END_ABORT && record.tx_pending==600);
+    fault_finish(END_TCP_ERROR,60,0);
+    reboot();
+    assert(record.reason==END_TCP_ERROR && record.tx_pending==60);
     return 0;
 }
 """

@@ -20,7 +20,7 @@ import uuid
 if os.name == "posix":
     import fcntl
 
-FIRMWARE = b"0.3.8"
+FIRMWARE = b"0.3.9"
 GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
 P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
 HEADER = struct.Struct("<4sI32s")
@@ -314,9 +314,12 @@ class Device:
 
         self._owner = 0
 
-    def _request_unlocked(self, kind, command, value=0, length=0):
+    def _request_unlocked(self, kind, command, value=0, length=0, payload=None):
+        out = self._owner if payload is None else payload
+        if payload is not None and (kind != 0x41 or len(payload) != length):
+            raise ValueError("Invalid USB OUT payload")
         if self.fd is not None:
-            payload = c.create_string_buffer(self._owner, length) if kind == 0x41 else c.create_string_buffer(length)
+            payload = c.create_string_buffer(out, length) if kind == 0x41 else c.create_string_buffer(length)
             raw = c.create_string_buffer(c.sizeof(Ctrl))
             ctrl = c.cast(raw, c.POINTER(Ctrl)).contents
             ctrl.bmRequestType = kind
@@ -330,19 +333,19 @@ class Device:
                 raise OSError("Short USB control transfer")
             return payload.raw if length else b""
         setup = int.from_bytes(struct.pack("<BBHHH", kind, command, value, 0, length), "little")
-        buf = c.create_string_buffer(self._owner, length) if kind == 0x41 else c.create_string_buffer(length)
+        buf = c.create_string_buffer(out, length) if kind == 0x41 else c.create_string_buffer(length)
         done = U()
         require(self.control(self.usb, setup, buf, length, c.byref(done), None))
         if done.value != length:
             raise OSError("Short USB control transfer")
         return buf.raw if buf else b""
 
-    def request(self, kind, command, value=0, length=0):
+    def request(self, kind, command, value=0, length=0, payload=None):
         lock = getattr(self, "_ctrl_lock", None)
         if lock is None:
-            return self._request_unlocked(kind, command, value, length)
+            return self._request_unlocked(kind, command, value, length, payload)
         with lock:
-            return self._request_unlocked(kind, command, value, length)
+            return self._request_unlocked(kind, command, value, length, payload)
 
     def _linux_bulk(self, ep, buf, timeout_ms):
         raw = c.create_string_buffer(c.sizeof(Bulk))
@@ -476,7 +479,14 @@ def fault(dev):
      done, minimum, reconnect, storage) = struct.unpack("<15I", data[4:])
     if storage in (0, 4) and not any(data[4:60]):
         return "No fault recorded" if storage == 0 else "Fault record read failed"
-    if (storage not in (1, 2, 3) or reason not in (3, 8, 9, 10) or
+    resets = {12: "task_watchdog", 13: "interrupt_watchdog", 14: "watchdog",
+              15: "panic", 16: "brownout"}
+    if reason in resets:
+        if storage not in (1, 2) or any(data[12:60]):
+            raise ValueError("Invalid FAULT3 reset record")
+        result = ("saved", "write_error")[storage - 1]
+        return f"fault={number} storage={result} reason={reason} reset={resets[reason]}"
+    if (storage not in (1, 2, 3) or reason not in (2, 3, 8, 9, 10, 11) or
             max(setup, ack) > 255 or max(pending_usb, pending_tcp) > 262144 or
             reconnect > 1 or (reconnect and reason != 3)):
         raise ValueError("Invalid FAULT3 counters")
@@ -504,12 +514,24 @@ def performance(dev):
             f"fifo={fifo} batch={batch}")
 
 
+def maintain(dev, action, serial):
+    op, suffix = {"reboot": (0x3b, b"RB"), "bootloader": (0x3c, b"DL")}[action]
+    status = dev.request(0xc1, 0x30, length=26)
+    if (len(status) != 26 or status[0] != 3 or status[1] > 1 or
+            status[2] > 1 or status[3] or serial.upper() != status[4:10].hex().upper()):
+        raise ValueError("Check board serial, firmware and idle state")
+    read_diagnostics(dev)
+    dev.request(0x41, op, length=8, payload=status[4:10] + suffix)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", type=int, default=0)
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("list", "status", "diag", "perf", "fault", "recv", "echo"):
         sub.add_parser(name)
+    for name in ("reboot", "bootloader"):
+        sub.add_parser(name).add_argument("serial", help="12 hex digits from status")
     sub.add_parser("send").add_argument("text")
     sub.add_parser("bench").add_argument("size", type=int, nargs="?", default=1048576)
     args = parser.parse_args()
@@ -554,6 +576,9 @@ def main():
                 print(performance(dev))
         elif busy:
             raise OSError("Wireless bridge is busy. Wait for the current session to finish and retry.")
+        elif args.cmd in ("reboot", "bootloader"):
+            maintain(dev, args.cmd, args.serial)
+            result = f"{args.serial.upper()} acknowledged {args.cmd}"
         elif not link:
             raise OSError("Wireless link offline")
         elif args.cmd == "send":

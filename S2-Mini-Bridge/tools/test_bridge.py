@@ -6,10 +6,50 @@ import ctypes
 import duplex
 import hashlib
 import package_pair
+import flash_pair
+import tempfile
+from pathlib import Path
 from unittest.mock import patch, Mock
 
 
 class Protocol(unittest.TestCase):
+    def test_package_must_match_before_switching_to_rom(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lines = []
+            for role in ("ap", "station"):
+                (root / role).mkdir()
+                for _, name in flash_pair.IMAGES:
+                    path = f"{role}/{name}.bin"
+                    data = bytes(48) + bridge.FIRMWARE.ljust(32, b"\0") + role.encode()
+                    (root / path).write_bytes(data)
+                    lines.append(hashlib.sha256(data).hexdigest() + "  " + path)
+            (root / "SHA256SUMS.txt").write_text("\n".join(lines), encoding="ascii")
+            flash_pair.check_package(root)
+            (root / "station/firmware.bin").write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                flash_pair.check_package(root)
+
+    @patch.object(flash_pair, "ports", return_value=["COM1", "COM2"])
+    def test_flash_preflights_both_rom_macs_and_matches_by_role(self, _ports):
+        serials = {"ap": "112233445566", "station": "665544332211"}
+        tool = Mock()
+        a, b = Mock(CHIP_NAME="ESP32-S2"), Mock(CHIP_NAME="ESP32-S2")
+        a.read_mac.return_value = bytes.fromhex(serials["ap"])
+        b.read_mac.return_value = bytes(6)
+        tool.detect_chip.side_effect = [b, a]
+        with self.assertRaisesRegex(OSError, "MACs"):
+            flash_pair.flash(serials, Path("."), tool)
+        tool.main.assert_not_called()
+        b.read_mac.return_value = bytes.fromhex(serials["station"])
+        tool.detect_chip.side_effect = [b, a]
+        flash_pair.flash(serials, Path("."), tool)
+        self.assertEqual(tool.main.call_count, 2)
+        for (args, kwargs), role, chip in zip(tool.main.call_args_list, serials, [a, b]):
+            self.assertIs(kwargs["esp"], chip)
+            self.assertEqual(args[0][-1], str(Path(role) / "firmware.bin"))
+            self.assertEqual(args[0][-6::2], ["0x1000", "0x8000", "0x10000"])
+
     def test_image_must_match_elf_and_role(self):
         ap = b"\0esp_wifi_ap_get_sta_list\0"
         sta = b"\0station_ready\0"
@@ -118,6 +158,32 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.performance(dev)
 
+    def test_maintenance_requires_serial_idle_and_matching_firmware(self):
+        dev = Mock()
+        mac = bytes.fromhex("00112233ABCD")
+        diag = bridge.FIRMWARE.ljust(64, b"\0")
+        for cmd, op, suffix in [("reboot", 0x3b, b"RB"), ("bootloader", 0x3c, b"DL")]:
+            dev.request.side_effect = [bytes([3, 0, 0, 0]) + mac + bytes(16), diag, b""]
+            bridge.maintain(dev, cmd, mac.hex())
+            dev.request.assert_called_with(0x41, op, length=8, payload=mac + suffix)
+            for head, serial, version in [(bytes([3, 0, 1, 1]), mac.hex(), diag),
+                                          (bytes([3, 0, 0, 0]), "000000000000", diag),
+                                          (bytes([3, 1, 1, 0]), mac.hex(), bytes(64))]:
+                dev.reset_mock()
+                dev.request.side_effect = [head + mac + bytes(16), version]
+                with self.assertRaises(ValueError):
+                    bridge.maintain(dev, cmd, serial)
+                self.assertTrue(all(args[0] == 0xc1 for args, _ in dev.request.call_args_list))
+
+    def test_reset_record(self):
+        dev = Mock()
+        for i in range(12, 17):
+            dev.request.return_value = struct.pack("<4s15I", b"UF03", 2, i, *([0]*12), 1)
+            self.assertIn("reset=", bridge.fault(dev))
+        dev.request.return_value = struct.pack("<4s15I", b"UF03", 2, 12, 1, *([0]*11), 1)
+        with self.assertRaises(ValueError):
+            bridge.fault(dev)
+
     def test_fault_snapshot(self):
         dev = Mock()
         dev.request.return_value = b"UF03" + bytes(60)
@@ -146,9 +212,9 @@ class Protocol(unittest.TestCase):
 
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.8", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.9", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.8 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 in_done=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.3.9 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 in_done=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad
@@ -344,7 +410,8 @@ class Protocol(unittest.TestCase):
         dev.write = Mock()
         dev.read = lambda n: b"S3RX" + dev._owner
 
-        def fake_request(kind, op, value=0, length=0):
+        def fake_request(kind, op, value=0, length=0, payload=None):
+            self.assertIsNone(payload)
             seen.append((kind, op, value, length))
             if op == 0x34:
                 return bridge.FIRMWARE.ljust(64, b"\0")

@@ -14,7 +14,7 @@ mod proxy_browser;
 mod session;
 mod sharing;
 pub(super) mod terminal;
-use crate::wireless::{self, Board};
+use crate::wireless::{self, Board, Maintenance};
 use eframe::egui::*;
 pub(crate) use session::Config;
 use session::{Msg, SHELLS, Session, SessionStats};
@@ -194,6 +194,8 @@ struct App {
     save_error: Option<String>,
     boards: Vec<Board>,
     usb_scan: Option<Receiver<io::Result<wireless::Scan>>>,
+    confirm_board: Option<(Board, Maintenance)>,
+    maintaining: Option<Receiver<io::Result<String>>>,
     discover_usb: fn(bool) -> io::Result<wireless::Scan>,
     refresh_mode: Refresh,
     usb_scan_failed: bool,
@@ -251,6 +253,8 @@ impl App {
             save_error: None,
             boards: Vec::new(),
             usb_scan: None,
+            confirm_board: None,
+            maintaining: None,
             discover_usb: wireless::scan,
             refresh_mode: Refresh::Background,
             usb_scan_failed: false,
@@ -275,7 +279,11 @@ impl App {
         }
     }
     fn idle(&self) -> bool {
-        self.job.is_none() && !self.supervisor.recovering() && !self.pending_wireless_start
+        self.job.is_none()
+            && !self.supervisor.recovering()
+            && !self.pending_wireless_start
+            && self.maintaining.is_none()
+            && self.confirm_board.is_none()
     }
     fn board(&self) -> Option<&Board> {
         self.boards
@@ -331,7 +339,7 @@ impl App {
         }
     }
     fn scan_usb(&mut self, ctx: &Context, manual: bool) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.maintaining.is_some() || self.confirm_board.is_some() {
             return;
         }
         if self.usb_scan.is_some() {
@@ -366,7 +374,23 @@ impl App {
         }
     }
     fn poll_usb(&mut self, ctx: &Context) {
-        if self.job.is_some() {
+        if let Some(rx) = &self.maintaining {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(io::Error::other("板卡维护线程已退出"))
+                }
+            };
+            self.maintaining = None;
+            match result {
+                Ok(message) => self.note(message, false),
+                Err(e) => self.note(format!("板卡操作失败 · {e}"), true),
+            }
+            self.next_scan = Instant::now() + Duration::from_millis(900);
+            return;
+        }
+        if self.job.is_some() || self.confirm_board.is_some() {
             return;
         }
         if let Some(rx) = &self.usb_scan {
@@ -831,7 +855,22 @@ impl App {
         .inner
     }
     fn board_picker(&mut self, ui: &mut Ui, width: f32) {
-        label(ui, "本机无线板卡");
+        ui.horizontal(|ui| {
+            label(ui, "本机无线板卡");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let available = self.usb_scan.is_none() && self.board().is_some_and(|b| !b.busy);
+                ui.add_enabled_ui(available, |ui| {
+                    ui.menu_button("维护", |ui| {
+                        for action in [Maintenance::Reboot, Maintenance::Bootloader] {
+                            if ui.button(action.title()).clicked() {
+                                self.confirm_board = self.board().cloned().map(|b| (b, action));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+            });
+        });
         let title = |b: &Board| format!("S2 Mini  ·  {}  ·  {}", b.role(), b.serial);
         let current = self.board().map(title).unwrap_or_else(|| {
             if self.supervisor.recovering() {
@@ -861,6 +900,57 @@ impl App {
                 .color(SUB)
                 .size(13.),
         );
+    }
+    fn board_dialog(&mut self, ctx: &Context) {
+        let Some((board, action)) = self.confirm_board.clone() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let response = Modal::new(Id::new("s2-maintenance")).show(ctx, |ui| {
+            ui.set_width(356.);
+            ui.heading(action.title());
+            ui.label(format!("{} · {}", board.role(), board.serial));
+            ui.add_space(6.);
+            ui.label(match action {
+                Maintenance::Reboot => "无线链路会暂时断开，板卡重启后自动重新配对。",
+                Maintenance::Bootloader => {
+                    "板卡会断开无线连接并切换为下载串口。完成烧录或按 RST 后才能恢复使用。"
+                }
+            });
+            ui.add_space(10.);
+            ui.horizontal(|ui| {
+                cancel = ui.button("取消").clicked();
+                confirm = ui.button(action.title()).clicked();
+            });
+        });
+        if cancel || response.should_close() {
+            self.confirm_board = None;
+        } else if confirm {
+            self.confirm_board = None;
+            if !self.idle()
+                || self.usb_scan.is_some()
+                || !self.cfg.wireless
+                || self
+                    .board()
+                    .is_none_or(|b| b.serial != board.serial || b.busy || b.ap != board.ap)
+            {
+                self.note("板卡状态变化，请刷新后重试", true);
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            self.maintaining = Some(rx);
+            self.info.ready = false;
+            self.note(format!("正在请求{}…", action.title()), false);
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let result = action
+                    .send(&board)
+                    .map(|()| format!("{} 已确认{}请求", board.serial, action.title()));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
     }
     fn browser_port(&self) -> Option<u16> {
         let job = self.job.as_ref()?;
@@ -1678,7 +1768,11 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_rgb(242, 245, 250)))
             .show(ctx, |ui| {
-                if self.settings.is_some() || self.blocked() {
+                if self.settings.is_some()
+                    || self.blocked()
+                    || self.maintaining.is_some()
+                    || self.confirm_board.is_some()
+                {
                     ui.disable();
                 }
                 let all = ui.max_rect();
@@ -1838,6 +1932,7 @@ impl eframe::App for App {
             });
         self.parameters(ctx);
         self.share_windows(ctx);
+        self.board_dialog(ctx);
     }
 }
 
@@ -2611,6 +2706,25 @@ mod tests {
             scan(&mut app, "busy");
             assert!(app.status.contains("busy") && !app.status.contains("已取消启动"));
         }
+    }
+
+    #[test]
+    fn maintenance_blocks_new_connections_and_discovery_until_done() {
+        let mut app = App::from_config(Config::default());
+        app.cfg.wireless = true;
+        let ctx = Context::default();
+        app.confirm_board = Some((wireless::tests::test_board(), Maintenance::Bootloader));
+        assert!(!app.idle());
+        app.scan_usb(&ctx, true);
+        assert!(app.usb_scan.is_none());
+        app.confirm_board = None;
+        let (tx, rx) = mpsc::channel();
+        app.maintaining = Some(rx);
+        app.poll_usb(&ctx);
+        assert!(!app.idle() && app.usb_scan.is_none());
+        tx.send(Err(io::Error::other("已移除"))).unwrap();
+        app.poll_usb(&ctx);
+        assert!(app.idle() && app.error && app.status.contains("已移除"));
     }
 
     #[test]

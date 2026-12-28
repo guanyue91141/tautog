@@ -17,11 +17,13 @@ stubs = r"""
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+static uint8_t requested;
+void maintenance_request(uint8_t op){assert(!requested);requested=op;}
 void schedule_wake(void){}
 void fault_control(uint8_t op, bool ack){(void)op; (void)ack;}
 void fault_read(uint8_t *data){memcpy(data,"UF03",4);}
 void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
-#define BRIDGE_VERSION "0.3.8"
+#define BRIDGE_VERSION "0.3.9"
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
@@ -151,6 +153,28 @@ int main(void){
     assert(query(PERF3,0,64) && !memcmp(reply_copy,"PF03",4));
     assert(!query(PERF3,0,63) && !query(PERF3,1,64));
     assert(query(DIAG3,0,64) && !strcmp((char*)reply_copy,BRIDGE_VERSION));
+    const int op=BRIDGE_AP ? BOOTLOADER3 : REBOOT3;
+    tusb_control_request_t r={0x41,op,0,0,8};
+    memcpy(host,mac,6);
+    memcpy(host+6,BRIDGE_AP?"DL":"RB",2);
+    assert(!query_raw(0x41,op,1,0,8) && !query_raw(0x41,op,0,1,8));
+    assert(!query_raw(0x41,op,0,0,7) && !query_raw(0x41,op,0,0,32));
+    assert(!query(op,0,8));
+    host[7]=0;
+    assert(!query_raw(0x41,op,0,0,8));
+    host[7]=BRIDGE_AP?'L':'B';
+    host[0]^=1;assert(!query_raw(0x41,op,0,0,8));host[0]^=1;
+    for(unsigned phase=S3_CLAIMED;phase<=S3_DRAINING;phase++){
+        state.phase=phase;last=now;
+        assert(!query_raw(0x41,op,0,0,8));
+    }
+    state.phase=S3_DOWN;
+    assert(tud_vendor_control_xfer_cb(0,CONTROL_STAGE_SETUP,&r));
+    assert(tud_vendor_control_xfer_cb(0,CONTROL_STAGE_DATA,&r) && !requested);
+    assert(query(STATUS3,0,26) && !requested);
+    state.phase=BRIDGE_AP?S3_DOWN:S3_ONLINE;
+    assert(query_raw(0x41,op,0,0,8) && requested==op);
+    assert(!query_raw(0x41,op,0,0,8));
     assert(diag.counters[LINKS]==1000 && diag.counters[EXPIRED]==1 && diag.counters[SESSIONS]==999);
     return 0;
 }

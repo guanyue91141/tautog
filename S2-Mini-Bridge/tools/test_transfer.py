@@ -47,6 +47,7 @@ static int fcntl(int fd, int cmd, int flags) {
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define tud_printer_write_flush() ((void)0)
+void watchdog_progress(void) {}
 #define taskYIELD() ((void)0)
 #define mbedtls_platform_zeroize(p,n) memset(p,0,n)
 #define N (1024*1024+17)

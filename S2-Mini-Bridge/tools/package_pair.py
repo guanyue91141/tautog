@@ -112,7 +112,7 @@ def main():
     for role, parts in builds.items():
         for name, data in parts.items():
             files[f"{role}/{name}.bin"] = data
-    for name in ("tools/bridge.py", "tools/duplex.py", "README.md"):
+    for name in ("tools/bridge.py", "tools/duplex.py", "tools/flash_pair.py", "README.md"):
         files[name] = (ROOT / name).read_bytes()
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()

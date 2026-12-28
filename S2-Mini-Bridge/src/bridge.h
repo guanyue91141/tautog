@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { STATUS3=0x30, CLAIM3, KEEP3, CLOSE3, DIAG3, READY3, GRANT3, STATE3, ABORT3, PERF3, FAULT3 };
+enum { STATUS3=0x30, CLAIM3, KEEP3, CLOSE3, DIAG3, READY3, GRANT3, STATE3, ABORT3, PERF3, FAULT3, REBOOT3, BOOTLOADER3 };
 enum { S3_DOWN, S3_ONLINE, S3_CLAIMED, S3_SYNCED, S3_READY, S3_ACTIVE, S3_CLOSING, S3_DRAINING };
 enum { END_NONE, END_CLOSE, END_ABORT, END_EXPIRED, END_RESET, END_TCP, END_ROLE, END_USB, END_DRAIN_TIMEOUT, END_USB_STALL, END_TCP_STALL, END_TCP_ERROR };
 enum { LINKS, EXPIRED, USB_FULL, TCP_WAIT, USB_PEAK, IN_DONE, TCP_TX, TCP_RX,
@@ -13,6 +13,8 @@ enum { BRIDGE_CHUNK = 8192, BRIDGE_BUFFER = 256 * 1024 };
 typedef struct {
     uint8_t tx[BRIDGE_BUFFER], rx[BRIDGE_BUFFER];
 } bridge_buffers_t;
+void maintenance_request(uint8_t op);
+void watchdog_progress(void);
 void schedule_wake(void);
 bool schedule_wait(bool want_usb, bool want_space);
 void fault_init(void);

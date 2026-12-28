@@ -230,6 +230,7 @@ bool transfer(int fd, bridge_buffers_t *buffers)
     mbedtls_platform_zeroize(key, sizeof(key));
     ESP_LOGI(TAG, "connected");
     while (tud_mounted() && !tud_suspended()) {
+        watchdog_progress();
         snapshot_t current = session_snapshot();
         if (current.phase == S3_CLOSING) break;
         // CLOSE follows an application acknowledgement. Drain any remaining
@@ -337,6 +338,11 @@ bool transfer(int fd, bridge_buffers_t *buffers)
     if (measuring) perf_sample(true);
     uint8_t reason = session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
     report_link(NULL, NULL);
-    fault_finish(reason, tx.used, rx.used);
+    // A 5 s host read timeout may abort before the 15 s firmware stall timer.
+    // Capture only sustained blockage, not a user cancelling a healthy transfer.
+    if (reason != END_ABORT ||
+        (to_tcp.waiting && (TickType_t)(xTaskGetTickCount() - to_tcp.since) >= pdMS_TO_TICKS(4000)) ||
+        (to_usb.waiting && (TickType_t)(xTaskGetTickCount() - to_usb.since) >= pdMS_TO_TICKS(4000)))
+        fault_finish(reason, tx.used, rx.used);
     return reason == END_CLOSE;
 }

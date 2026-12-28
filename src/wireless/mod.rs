@@ -26,7 +26,7 @@ const READ_SIZE: usize = 4096;
 type ReadBlock = Box<[u8; READ_SIZE]>;
 
 fn direction(request: u8) -> u8 {
-    if matches!(request, 0x31 | 0x32 | 0x33 | 0x35 | 0x38) {
+    if matches!(request, 0x31 | 0x32 | 0x33 | 0x35 | 0x38 | 0x3b | 0x3c) {
         0x41
     } else {
         0xc1
@@ -139,6 +139,62 @@ fn devices(
 }
 
 #[cfg(feature = "gui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maintenance {
+    Reboot,
+    Bootloader,
+}
+
+#[cfg(feature = "gui")]
+impl Maintenance {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Reboot => "重启板卡",
+            Self::Bootloader => "进入下载模式",
+        }
+    }
+
+    fn packet(self, serial: &str) -> io::Result<(u8, [u8; 8])> {
+        if !valid_serial(serial) {
+            return Err(io::Error::other("无效的板卡序列号"));
+        }
+        let mut data = [0; 8];
+        let mac =
+            u64::from_str_radix(serial, 16).map_err(|_| io::Error::other("无效的板卡序列号"))?;
+        data[..6].copy_from_slice(&mac.to_be_bytes()[2..]);
+        let (op, suffix) = match self {
+            Self::Reboot => (0x3b, b"RB"),
+            Self::Bootloader => (0x3c, b"DL"),
+        };
+        data[6..].copy_from_slice(suffix);
+        Ok((op, data))
+    }
+
+    pub fn send(self, target: &Board) -> io::Result<()> {
+        let (op, mut data) = self.packet(&target.serial)?;
+        let mut error = None;
+        for item in devices(Some(&target.serial), true, || Ok(()))? {
+            let (board, dev) = match item {
+                Ok(found) => found,
+                Err(e) => {
+                    error = Some(e);
+                    continue;
+                }
+            };
+            if board.serial != target.serial {
+                continue;
+            }
+            if board.ap != target.ap || board.busy || target.busy {
+                return Err(io::Error::other("板卡角色变化或正在使用，请刷新"));
+            }
+            read_diagnostics(&dev)?;
+            return dev.control_exact(op, 0, &mut data);
+        }
+        Err(error.unwrap_or_else(|| io::Error::other("未找到指定的 USB 板卡")))
+    }
+}
+
+#[cfg(feature = "gui")]
 pub struct Scan {
     pub partial_error: Option<String>,
     pub boards: Vec<Board>,
@@ -227,7 +283,25 @@ fn fault_summary(data: &[u8; 64]) -> io::Result<String> {
         4 if data[4..60].iter().all(|&x| x == 0) => return Ok("故障快照读取失败".into()),
         _ => return Err(invalid()),
     };
-    if !matches!(field(2), 3 | 8..=10)
+    let reset = match field(2) {
+        12 => Some("任务看门狗"),
+        13 => Some("中断看门狗"),
+        14 => Some("硬件看门狗"),
+        15 => Some("程序异常"),
+        16 => Some("供电电压过低"),
+        _ => None,
+    };
+    if let Some(cause) = reset {
+        if data[12..60].iter().any(|&n| n != 0) || field(15) == 3 {
+            return Err(invalid());
+        }
+        return Ok(format!(
+            "故障快照 #{}（{}）· 上次异常复位原因为{cause}",
+            field(1),
+            storage
+        ));
+    }
+    if !matches!(field(2), 2 | 3 | 8..=11)
         || field(4) > 255
         || field(5) > 255
         || field(14) > 1
@@ -1251,12 +1325,36 @@ pub mod tests {
         );
     }
 
+    #[cfg(feature = "gui")]
+    #[test]
+    fn maintenance_binds_to_serial_and_uses_out_only() {
+        for (action, op, tag) in [
+            (Maintenance::Reboot, 0x3b, b"RB"),
+            (Maintenance::Bootloader, 0x3c, b"DL"),
+        ] {
+            assert_eq!(direction(op), 0x41);
+            let (code, data) = action.packet("00112233AAFF").unwrap();
+            assert_eq!(op, code);
+            assert_eq!(data[..6], [0, 17, 34, 51, 170, 255]);
+            assert_eq!(&data[6..], tag);
+            assert!(action.packet("00112233AAFG").is_err());
+            assert!(action.packet("00112233").is_err());
+        }
+    }
+
     #[test]
     fn fault_snapshot_is_strict_and_separate_from_live_status() {
         let mut f = [0_u8; 64];
         assert!(fault_summary(&f).is_err());
         f[..4].copy_from_slice(b"UF03");
         assert_eq!(fault_summary(&f).unwrap(), "无故障快照");
+        f[60] = 1;
+        f[8] = 12;
+        assert!(fault_summary(&f).unwrap().contains("任务看门狗"));
+        f[12] = 1;
+        assert!(fault_summary(&f).is_err());
+        f[12] = 0;
+        f[8] = 0;
         f[60] = 4;
         assert!(fault_summary(&f).unwrap().contains("读取失败"));
         for (i, v) in [
@@ -1314,7 +1412,7 @@ pub mod tests {
         }
         let mut data = [0; 64];
         assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let version = b"0.3.8"; // DIAG from the shipping S2 pair, independent of Cargo.
+        let version = b"0.3.9"; // DIAG from the shipping S2 pair, independent of Cargo.
         data[..version.len()].copy_from_slice(version);
         data[16..20].copy_from_slice(&257u32.to_le_bytes());
         data[20] = 3;

@@ -73,7 +73,8 @@ static unsigned tud_printer_read_available(void){
 typedef int xfer_result_t;
 #define XFER_RESULT_SUCCESS 0
 static bool reject;
-bool __real_usbd_edpt_xfer(uint8_t p,uint8_t e,uint8_t *b,uint16_t l,bool i){
+typedef uint8_t tu_fifo_t;
+bool __real_usbd_edpt_xfer_fifo(uint8_t p,uint8_t e,uint8_t *b,uint16_t l,bool i){
     (void)p;(void)e;(void)b;(void)l;(void)i;return !reject;
 }
 bool __real_printerd_xfer_cb(uint8_t p,uint8_t e,xfer_result_t r,uint32_t n){
@@ -81,7 +82,7 @@ bool __real_printerd_xfer_cb(uint8_t p,uint8_t e,xfer_result_t r,uint32_t n){
 }
 """
 test = r"""
-static void submit(uint16_t n){assert(__wrap_usbd_edpt_xfer(0,0x81,NULL,n,false));}
+static void submit(uint16_t n){assert(__wrap_usbd_edpt_xfer_fifo(0,0x81,NULL,n,false));}
 static void complete(unsigned n){assert(__wrap_printerd_xfer_cb(0,0x81,0,n));}
 int main(void){
     schedule_wake();
@@ -124,7 +125,7 @@ int main(void){
     assert(!out.active && !out.wait_ms && !out.mean_in && !out.completions);
     submit(36); perf_start(); complete(36);  // previous sync
     reject=true;
-    assert(!__wrap_usbd_edpt_xfer(0,0x81,NULL,2048,false));
+    assert(!__wrap_usbd_edpt_xfer_fifo(0,0x81,NULL,2048,false));
     assert(!in.pending);
     complete(36);
     reject=false;
@@ -146,10 +147,74 @@ int main(void){
     return 0;
 }
 """
+# Check actual supervisor code without initiating a real board reset.
+monitor = body("main.c")
+supervision = (monitor[monitor.index("static TaskHandle_t supervisor;"):monitor.index("static void bridge(")]
+               + "static void supervisor_loop(void){\n"
+               + monitor[monitor.index("    esp_task_wdt_config_t wdt"):monitor.index("// EP 0x81")])
+monitor_stubs = r"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <assert.h>
+#include <setjmp.h>
+typedef unsigned TaskHandle_t, esp_task_wdt_user_handle_t, TickType_t;
+typedef int BaseType_t;
+typedef struct { unsigned timeout_ms, idle_core_mask; bool trigger_panic; } esp_task_wdt_config_t;
+static unsigned ticks, msg, resets, probes, wait_count, suspended_ms, disconnected, force;
+static jmp_buf env;
+#define ESP_ERROR_CHECK(x) assert((x)==0)
+#define ESP_OK 0
+#define ESP_ERR_NO_MEM 1
+#define pdPASS 1
+#define pdTRUE 1
+#define pdMS_TO_TICKS(n) (n)
+#define xTaskCreate(fn,name,stack,arg,prio,out) pdPASS
+#define xTaskGetTickCount() ticks
+#define esp_task_wdt_reset() (++resets, 0)
+#define esp_task_wdt_add_user(n,u) (*(u)=7, 0)
+#define esp_task_wdt_reset_user(u) (assert((u)==7), ++probes, 0)
+#define esp_task_wdt_reconfigure(c) (assert((c)->timeout_ms==12000 && (c)->idle_core_mask==1 && (c)->trigger_panic),0)
+#define xTaskNotify(h,o,m) (assert((h)==1), msg=(o))
+#define usbd_defer_func(f,a,isr) f(a)
+#define vTaskDelay(n) (suspended_ms+=(n))
+#define tud_disconnect() (assert(suspended_ms==50), ++disconnected)
+#define REG_SET_BIT(r,b) (assert(disconnected && suspended_ms==250), ++force)
+#define esp_restart() longjmp(env,1)
+static int xTaskNotifyWait(unsigned start, unsigned end, uint32_t *op, unsigned timeout) {
+    assert(start==0 && end==UINT32_MAX && timeout==1000 && ++wait_count<=3);
+    *op = wait_count==3 ? msg : 0xff;
+    return wait_count>1;
+}
+"""
+monitor_test = r"""
+int main(void) {
+    supervisor=1;
+    ticks=499;watchdog_progress();assert(!resets);
+    ticks=500;watchdog_progress();watchdog_progress();assert(resets==1);
+    ticks=UINT32_MAX-200;watchdog_progress();
+    ticks=299;watchdog_progress();assert(resets==3);
+    maintenance_request(REBOOT3);
+    if(!setjmp(env)) supervisor_loop();
+    assert(probes==3 && !force && disconnected==1 && suspended_ms==250);
+    wait_count=suspended_ms=disconnected=0;
+    maintenance_request(BOOTLOADER3);
+    if(!setjmp(env)) supervisor_loop();
+    assert(probes==6 && force==1 && disconnected==1 && suspended_ms==250);
+    return 0;
+}
+"""
 with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / "supervisor.exe"
+    header = (src / "bridge.h").read_text(encoding="utf8").replace("#pragma once","")
+    subprocess.run(["gcc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                   input=header + monitor_stubs + supervision + monitor_test, text=True, check=True)
+    subprocess.run([str(exe)], check=True, timeout=10)
+    print("Supervisor watchdog setup, idle USB probes, restart ordering and download flag OK")
+
     exe = Path(tmp) / "test.exe"
     subprocess.run(["gcc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
-                   input=stubs + body("schedule.c") + body("performance.c") + "\nbool __real_usbd_edpt_xfer" +
-                         body("main.c").split("bool __real_usbd_edpt_xfer", 1)[1] + test, text=True, check=True)
+                   input=stubs + body("schedule.c") + body("performance.c") + "\nbool __real_usbd_edpt_xfer_fifo" +
+                         body("main.c").split("bool __real_usbd_edpt_xfer_fifo", 1)[1] + test, text=True, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
     print("USB task notifications, coalescing, timeout races and PERF3 counters OK")

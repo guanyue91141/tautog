@@ -78,13 +78,37 @@ void tud_printer_soft_reset_cb(uint8_t itf)
 bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_request_t const *r)
 {
     static uint8_t payload[64];
+    // Only this USB task accepts commands. A new SETUP cancels an incomplete OUT.
+    static uint8_t armed;
+    static bool restarting;
+    bool maintenance = r->bmRequestType == 0x41 &&
+                       (r->bRequest == REBOOT3 || r->bRequest == BOOTLOADER3);
+    if (stage == CONTROL_STAGE_SETUP) {
+        armed = 0;
+        if (restarting) return false;
+    }
     if (stage == CONTROL_STAGE_SETUP || stage == CONTROL_STAGE_ACK)
         fault_control(r->bRequest, stage == CONTROL_STAGE_ACK);
     if (stage == CONTROL_STAGE_ACK) {
+        if (maintenance && armed == r->bRequest) {
+            armed = 0;
+            restarting = true;
+            maintenance_request(r->bRequest);
+        }
         memset(payload, 0, sizeof(payload));
         return true;
     }
     if (stage == CONTROL_STAGE_DATA && r->bmRequestType == 0x41) {
+        if (maintenance) {
+            uint8_t phase = session_snapshot().phase;
+            // MAC followed by a nonzero two-byte suffix also rejects short packets.
+            bool valid = (phase == S3_DOWN || phase == S3_ONLINE) &&
+                         !memcmp(payload, mac, 6) &&
+                         !memcmp(payload + 6, r->bRequest == REBOOT3 ? "RB" : "DL", 2);
+            memset(payload, 0, sizeof(payload));
+            if (valid) armed = r->bRequest;
+            return valid;
+        }
         bool ok = session_control(r->bRequest, r->wValue, payload);
         // Only the TinyUSB task may reset the FIFO indices. Its endpoint
         // completions are serialized with this callback. The bridge is
@@ -104,6 +128,10 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
         return tud_control_xfer(port, r, (void *)&msos, sizeof(msos));
     if (r->wIndex || r->wLength > sizeof(payload)) return false;
     if (r->bmRequestType == 0x41) {
+        if (maintenance) {
+            if (r->wValue || r->wLength != 8) return false;
+            return tud_control_xfer(port, r, payload, 8);
+        }
         if (r->wLength != 32) return false;
         switch (r->bRequest) {
         case CLAIM3: case READY3: case KEEP3: case CLOSE3: case ABORT3:
