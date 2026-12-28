@@ -5,9 +5,9 @@ set(printer_defs
     CFG_TUD_PRINTER=1
     CFG_TUD_PRINTER_RX_BUFSIZE=8192
     CFG_TUD_PRINTER_TX_BUFSIZE=8192
-    CFG_TUD_PRINTER_RX_EPSIZE=64
-    # IN staging size, independent of the 64-byte FS endpoint descriptor.
-    # TinyUSB splits this into up to 32 packets and terminates bursts with a ZLP.
+    # DWC2 slave FIFO batch limits applied by the submission wrapper.
+    # Both full-speed endpoints keep their 64-byte packet size.
+    CFG_TUD_PRINTER_RX_EPSIZE=512
     CFG_TUD_PRINTER_TX_EPSIZE=2048
 )
 foreach(name IN ITEMS espressif__tinyusb espressif__esp_tinyusb)
@@ -17,6 +17,6 @@ endforeach()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE ${printer_defs})
 target_compile_definitions(${COMPONENT_LIB} PRIVATE BRIDGE_VERSION="${PROJECT_VER}")
 
-# Track the actual printer endpoint completion length. The stock application
-# callback has no length parameter. Keep the pinned TinyUSB sources unmodified.
+# Bound FIFO submissions and track actual IN completion lengths without
+# modifying the pinned TinyUSB sources.
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=printerd_xfer_cb" "-Wl,--wrap=usbd_edpt_xfer_fifo")

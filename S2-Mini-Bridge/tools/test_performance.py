@@ -20,6 +20,7 @@ stubs = r"""
 #define esp_clk_cpu_freq() 240000000
 #define CFG_TUD_PRINTER_TX_BUFSIZE 8192
 #define CFG_TUD_PRINTER_TX_EPSIZE 2048
+#define CFG_TUD_PRINTER_RX_EPSIZE 512
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
@@ -57,6 +58,7 @@ static unsigned ulTaskNotifyTake(int clear, unsigned wait){
     if(wait) {
         ++waits;
         if(mode==1){schedule_wake();schedule_wake();}
+        if(mode==5) usb_in=64; // One full OUT packet, no completion yet.
         if(!pending && mode!=4) idle+=1000;
         ++ticks;
     }
@@ -73,9 +75,22 @@ static unsigned tud_printer_read_available(void){
 typedef int xfer_result_t;
 #define XFER_RESULT_SUCCESS 0
 static bool reject;
+enum { END_USB = 7 };
+static unsigned usb_errors;
+static void session_end(uint8_t cause) { assert(cause == END_USB); ++usb_errors; }
+static uint16_t submitted;
 typedef uint8_t tu_fifo_t;
+static uint16_t rx_space;
+#define tu_fifo_remaining(f) ((void)(f),rx_space)
+static uint16_t tu_fifo_read_n(tu_fifo_t *f, uint8_t *dst, uint16_t n) {
+    (void)f;assert(dst && n && n<=CFG_TUD_PRINTER_TX_EPSIZE);return n;
+}
+static bool usbd_edpt_xfer(uint8_t p,uint8_t e,uint8_t *b,uint16_t l,bool i){
+    assert(!p && e==0x81 && b && l && !i);submitted=l;return !reject;
+}
 bool __real_usbd_edpt_xfer_fifo(uint8_t p,uint8_t e,uint8_t *b,uint16_t l,bool i){
-    (void)p;(void)e;(void)b;(void)l;(void)i;return !reject;
+    assert(e!=0x81 || !l);
+    (void)p;(void)e;(void)b;(void)i;submitted=l;return !reject;
 }
 bool __real_printerd_xfer_cb(uint8_t p,uint8_t e,xfer_result_t r,uint32_t n){
     (void)p;(void)e;(void)r;(void)n;return true;
@@ -104,6 +119,12 @@ int main(void){
     mode=0;
     for(int i=0;i<1000;i++) assert(schedule_wait(false,false));
     assert(!pending && !waiting && signals==3 && waits==3 && delays==1000);
+    mode=5;
+    uint32_t before=ticks;
+    assert(schedule_wait(true,false));
+    assert(usb_in==64 && !schedule_wait(true,false));
+    assert(ticks==before+1 && signals==3 && waits==4 && !pending && !waiting);
+    usb_in=mode=0;
     perf_t out;
     perf_read((uint8_t*)&out);
     assert(!memcmp(out.magic,"PF03",4) && !out.cpu_mhz);
@@ -124,13 +145,24 @@ int main(void){
     perf_start(); perf_sample(true); perf_read((uint8_t*)&out);
     assert(!out.active && !out.wait_ms && !out.mean_in && !out.completions);
     submit(36); perf_start(); complete(36);  // previous sync
+    assert(!usb_errors);
     reject=true;
     assert(!__wrap_usbd_edpt_xfer_fifo(0,0x81,NULL,2048,false));
-    assert(!in.pending);
+    assert(!in.pending && usb_errors==1);
     complete(36);
     reject=false;
-    submit(2048); complete(2048);
-    submit(0); complete(0);
+    for (rx_space=64; rx_space<=8192; ++rx_space) {
+        assert(__wrap_usbd_edpt_xfer_fifo(0,0x01,NULL,64,false));
+        assert(submitted >= 64 && submitted <= CFG_TUD_PRINTER_RX_EPSIZE && submitted%64 == 0);
+        assert(submitted <= rx_space && (submitted == CFG_TUD_PRINTER_RX_EPSIZE || rx_space-submitted < 64));
+        assert(!in.pending);
+    }
+    assert(__wrap_usbd_edpt_xfer_fifo(0,0x01,NULL,0,false));
+    assert(!submitted && !in.pending);
+    assert(__wrap_usbd_edpt_xfer_fifo(0,0x80,NULL,64,false));
+    assert(submitted == 64 && !in.pending);
+    submit(8192); assert(submitted==2048 && in.pending); complete(submitted);
+    submit(0); assert(!submitted && !in.pending); complete(0);
     submit(128); assert(__wrap_printerd_xfer_cb(0,0x81,1,128));
     submit(2048); // queued, not complete at end
     perf_sample(true); perf_read((uint8_t*)&out);
@@ -143,7 +175,7 @@ int main(void){
     in.bytes=in.count*256;
     for(int i=0;i<6;i++){ submit(256);complete(256); }
     perf_sample(true); perf_read((uint8_t*)&out);
-    assert(out.completions==5 && out.mean_in==256);
+    assert(out.completions==5 && out.mean_in==256 && usb_errors==1);
     return 0;
 }
 """

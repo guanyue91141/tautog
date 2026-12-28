@@ -125,11 +125,39 @@ void app_main(void)
 bool __real_usbd_edpt_xfer_fifo(uint8_t, uint8_t, tu_fifo_t *, uint16_t, bool);
 bool __wrap_usbd_edpt_xfer_fifo(uint8_t port, uint8_t ep, tu_fifo_t *buf, uint16_t len, bool is_isr)
 {
-    bool tracked = ep == 0x81 && len;
-    if (tracked) perf_submit();
-    bool accepted = __real_usbd_edpt_xfer_fifo(port, ep, buf, len, is_isr);
-    if (tracked && !accepted) perf_complete(0);
-    return accepted;
+    enum { packet = 64, max_batch = 127 * packet,
+           tx_batch = CFG_TUD_PRINTER_TX_EPSIZE, rx_batch = CFG_TUD_PRINTER_RX_EPSIZE };
+    _Static_assert(tx_batch > 0 && tx_batch <= max_batch && tx_batch % packet == 0,
+                   "Invalid full-speed IN batch");
+    _Static_assert(rx_batch > 0 && rx_batch <= max_batch && rx_batch % packet == 0,
+                   "Invalid full-speed OUT batch");
+
+    // In slave mode TinyUSB requests the whole FIFO, bypassing xfer_len.
+    // A full 8 KiB would need 128 packets. Keep the submitted prefix
+    // separate so a new CLAIM can clear the FIFO while an old IN finishes.
+    if (ep == 0x81 && len) {
+        static _Alignas(4) uint8_t stage[tx_batch];
+        if (len > tx_batch) len = tx_batch;
+        len = tu_fifo_read_n(buf, stage, len);
+        if (len) perf_submit();
+        bool accepted = usbd_edpt_xfer(port, ep, stage, len, is_isr);
+        if (len && !accepted) {
+            // The prefix has left the FIFO. Never continue a partial stream.
+            perf_complete(0);
+            session_end(END_USB);
+        }
+        return accepted;
+    }
+
+    // TinyUSB arms one OUT packet after claiming the endpoint. Only the
+    // reader can free space until submission. DWC2 publishes each packet
+    // to this FIFO immediately, so the 1 ms poll sees even a lone full
+    // packet before the multi-packet transfer completes.
+    if (ep == 0x01 && len == packet) {
+        uint16_t space = tu_fifo_remaining(buf);
+        len = space >= rx_batch ? rx_batch : space - space % packet;
+    }
+    return __real_usbd_edpt_xfer_fifo(port, ep, buf, len, is_isr);
 }
 
 bool __real_printerd_xfer_cb(uint8_t, uint8_t, xfer_result_t, uint32_t);
