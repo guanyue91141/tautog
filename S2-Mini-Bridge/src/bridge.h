@@ -9,7 +9,7 @@ enum { LINKS, EXPIRED, USB_FULL, TCP_WAIT, USB_PEAK, DMA_DONE, TCP_TX, TCP_RX,
        WIFI_LOST, LAST_REASON, RSSI, SESSIONS };
 typedef struct { uint8_t token[32], phase, role; } snapshot_t;
 
-enum { BRIDGE_CHUNK = 8192, BRIDGE_BUFFER = 64 * 1024 };
+enum { BRIDGE_CHUNK = 8192, BRIDGE_BUFFER = 256 * 1024 };
 typedef struct {
     uint8_t tx[BRIDGE_BUFFER], rx[BRIDGE_BUFFER];
 } bridge_buffers_t;

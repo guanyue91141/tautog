@@ -36,7 +36,7 @@ const HIGH_LIMIT: usize = 128;
 const LOW_LIMIT: usize = 512;
 
 const TERMINAL_WINDOW: usize = 32 * 1024;
-const PROXY_WINDOW: usize = 128 * 1024;
+const PROXY_WINDOW: usize = 256 * 1024;
 const MAX_PROXY_DATA: usize = 4096;
 const WINDOW_STEP: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -1529,6 +1529,28 @@ mod tests {
         assert!(sender.return_credit(b"last output".len()));
         sender.finish_output(Duration::from_secs(1)).unwrap();
         assert_eq!(sender.recv_next().unwrap(), [FRAME_END]);
+    }
+
+    #[test]
+    fn full_window_update_replenishes_only_its_stream() {
+        let hub = ProxyHub::new(MuxSender::new(), Arc::default(), true, true, 8);
+        let first = hub.register_server_stream(1).unwrap();
+        let second = hub.register_server_stream(2).unwrap();
+        let window = 256 * 1024;
+        for stream in [&first, &second] {
+            assert_eq!(stream.take_credit(window + 1, hub.stall).unwrap(), window);
+        }
+        let update = |n: u32| {
+            let mut frame = 1u64.to_be_bytes().to_vec();
+            frame.extend_from_slice(&n.to_be_bytes());
+            hub.handle_frame(FRAME_PROXY_WINDOW, &frame)
+        };
+        assert!(update(0).is_err());
+        assert!(update(window as u32 + 1).is_err());
+        assert_eq!(first.window.0.lock().unwrap().credit, 0);
+        update(window as u32).unwrap();
+        assert_eq!(first.take_credit(window + 1, hub.stall).unwrap(), window);
+        assert_eq!(second.window.0.lock().unwrap().credit, 0);
     }
 
     #[test]

@@ -20,7 +20,7 @@ import uuid
 if os.name == "posix":
     import fcntl
 
-FIRMWARE = b"0.3.6"
+FIRMWARE = b"0.3.7"
 GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
 P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
 HEADER = struct.Struct("<4sI32s")

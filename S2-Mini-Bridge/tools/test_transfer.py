@@ -55,9 +55,11 @@ static size_t at,bt,ra,rb,ticks;
 static bool linked, est_bad_magic, force_reset, draining;
 static size_t limit=N;
 static bool bulk;
-// The generated input patterns below repeat after 128 KiB. Compare in
-// place to exercise a long stream without a 400 MiB host allocation.
-#define PERIOD (128*1024)
+// Use distinct bytes on successive laps of the ring. Compare the long
+// stream in place without a 400 MiB host allocation.
+#define PERIOD (512*1024)
+_Static_assert(BRIDGE_BUFFER == 256*1024, "unexpected bridge capacity");
+_Static_assert(PERIOD + BRIDGE_CHUNK <= N, "pattern must include wrap overlap");
 static void verify_bulk(const void *p, size_t n, const uint8_t *pattern, size_t *pos) {
     assert(n && n<=BRIDGE_CHUNK && *pos+n<=limit);
     assert(!memcmp(p,pattern+*pos%PERIOD,n));
@@ -229,7 +231,7 @@ int main(void) {
 
     // Full bidirectional transfer (including establish() inside transfer()) with backpressure.
     reset_est();
-    for (size_t i = 0; i < N; i++) { a[i] = (uint8_t)((i * 13) ^ (i >> 9)); b[i] = (uint8_t)((i * 29) ^ (i >> 5)); }
+    for (size_t i = 0; i < N; i++) { a[i] = (uint8_t)((i * 13) ^ (i >> 9) ^ (i >> 11)); b[i] = (uint8_t)((i * 29) ^ (i >> 5) ^ (i >> 11)); }
     transfer(1, &buffers);
     assert(!linked && ra == N && rb == N);
     assert(waits > 0 && pressure[0] && pressure[1]);

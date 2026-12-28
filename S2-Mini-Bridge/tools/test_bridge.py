@@ -120,9 +120,9 @@ class Protocol(unittest.TestCase):
 
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.6", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.3.7", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.6 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.3.7 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 dma=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad

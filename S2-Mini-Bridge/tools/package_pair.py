@@ -44,8 +44,9 @@ def validate(role, secrets):
     config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
     for key, value in {
         "ESP_DEFAULT_CPU_FREQ_MHZ": 240, "COMPILER_OPTIMIZATION_PERF": 1,
-        "TINYUSB_MODE_DMA": 1, "LWIP_TCP_SND_BUF_DEFAULT": 11520,
-        "LWIP_TCP_WND_DEFAULT": 17280, "LWIP_TCP_RECVMBOX_SIZE": 16,
+        "TINYUSB_MODE_DMA": 1, "LWIP_WND_SCALE": 1, "LWIP_TCP_RCV_SCALE": 1,
+        "LWIP_TCP_SND_BUF_DEFAULT": 32768, "LWIP_TCP_WND_DEFAULT": 65536,
+        "LWIP_TCP_RECVMBOX_SIZE": 48,
         "LWIP_TCP_MSS": 1440, "LWIP_TCP_OVERSIZE_MSS": 1, "LWIP_SO_LINGER": 1,
         "SPIRAM": 1, "SPIRAM_BOOT_INIT": 1, "SPIRAM_MEMTEST": 1,
         "SPIRAM_SPEED_80M": 1, "SPIRAM_USE_CAPS_ALLOC": 1, "SPIRAM_TRY_ALLOCATE_WIFI_LWIP": 1,
