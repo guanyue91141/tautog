@@ -30,8 +30,34 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 flash_pair.check_package(root)
 
+    @patch.object(flash_pair.time, "sleep")
+    def test_start_application_clears_only_force_bit_and_resets_once(self, _sleep):
+        for flags, stuck in [(0x20, False), (0x21, False), (0x21, True)]:
+            with self.subTest(flags=flags, stuck=stuck):
+                chip = Mock()
+                stub = chip.STUB_CLASS.return_value
+                stub.RTC_CNTL_OPTION1_REG = 0x3F408128
+                stub.RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK = 1
+                stub.read_reg.side_effect = [flags, flags if stuck else 0x20]
+                if stuck:
+                    with self.assertRaisesRegex(OSError, "force-download"):
+                        flash_pair.start_application(chip)
+                    stub.command.assert_not_called()
+                else:
+                    flash_pair.start_application(chip)
+                    self.assertEqual(stub._port.timeout, 1)
+                    stub.command.assert_called_once_with(
+                        stub.ESP_WRITE_REG, struct.pack("<IIII", 0x3F408000, 1 << 31, 1 << 31, 0),
+                        wait_response=False, timeout=1)
+                if flags & 1:
+                    stub.write_reg.assert_called_once_with(0x3F408128, 0, 1)
+                    self.assertEqual(stub.read_reg.call_count, 2)
+                else:
+                    stub.write_reg.assert_not_called()
+
+    @patch.object(flash_pair, "start_application")
     @patch.object(flash_pair, "ports", return_value=["COM1", "COM2"])
-    def test_flash_preflights_both_rom_macs_and_matches_by_role(self, _ports):
+    def test_flash_preflights_both_rom_macs_and_matches_by_role(self, _ports, start):
         serials = {"ap": "112233445566", "station": "665544332211"}
         tool = Mock()
         a, b = Mock(CHIP_NAME="ESP32-S2"), Mock(CHIP_NAME="ESP32-S2")
@@ -41,12 +67,28 @@ class Protocol(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "MACs"):
             flash_pair.flash(serials, Path("."), tool)
         tool.main.assert_not_called()
+        start.assert_not_called()
         b.read_mac.return_value = bytes.fromhex(serials["station"])
+        tool.detect_chip.side_effect = [b, a]
+        b.uses_usb_otg.return_value = False
+        with self.assertRaisesRegex(OSError, "USB-OTG"):
+            flash_pair.flash(serials, Path("."), tool)
+        tool.main.assert_not_called()
+        start.assert_not_called()
+        b.uses_usb_otg.return_value = True
+        tool.detect_chip.side_effect = [b, a]
+        tool.main.side_effect = OSError("write failed")
+        with self.assertRaisesRegex(OSError, "write failed"):
+            flash_pair.flash(serials, Path("."), tool)
+        start.assert_not_called()
+        tool.main.reset_mock(side_effect=True)
         tool.detect_chip.side_effect = [b, a]
         flash_pair.flash(serials, Path("."), tool)
         self.assertEqual(tool.main.call_count, 2)
+        self.assertEqual([args[0] for args, _ in start.call_args_list], [a, b])
         for (args, kwargs), role, chip in zip(tool.main.call_args_list, serials, [a, b]):
             self.assertIs(kwargs["esp"], chip)
+            self.assertEqual(args[0][4:7], ["--after", "no_reset_stub", "write_flash"])
             self.assertEqual(args[0][-1], str(Path(role) / "firmware.bin"))
             self.assertEqual(args[0][-6::2], ["0x1000", "0x8000", "0x10000"])
 

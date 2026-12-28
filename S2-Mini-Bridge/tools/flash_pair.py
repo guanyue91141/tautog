@@ -4,11 +4,15 @@ from contextlib import ExitStack, closing
 from hashlib import sha256
 from pathlib import Path
 import re
+import struct
 import time
 
 import bridge
 
 ROOT = Path(__file__).resolve().parents[1]
+# ESP-IDF soc/esp32s2/register/soc/rtc_cntl_reg.h
+RTC_CNTL_OPTIONS0_REG = 0x3F408000
+RTC_CNTL_SW_SYS_RST = 1 << 31
 IMAGES = (("0x1000", "bootloader"), ("0x8000", "partitions"), ("0x10000", "firmware"))
 
 
@@ -62,6 +66,26 @@ def ports():
     return sorted(p.device for p in comports() if (p.vid, p.pid) == (0x303a, 0x0002))
 
 
+def start_application(chip):
+    # esptool 4.11 leaves the RAM stub running on the original USB handle.
+    # RTS alone can leave S2's native CDC port unresponsive. Clear only the
+    # volatile force-download bit before requesting an RTC system reset.
+    stub = chip.STUB_CLASS(chip)
+    option = stub.RTC_CNTL_OPTION1_REG
+    force = stub.RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK
+    if stub.read_reg(option) & force:
+        stub.write_reg(option, 0, force)
+        if stub.read_reg(option) & force:
+            raise OSError("ESP32-S2 did not clear force-download mode")
+
+    # Reset removes USB immediately. Keep the same timeout across command()
+    # so pyserial does not reconfigure the disappearing Windows port.
+    stub._port.timeout = 1
+    reset = struct.pack("<IIII", RTC_CNTL_OPTIONS0_REG, RTC_CNTL_SW_SYS_RST, RTC_CNTL_SW_SYS_RST, 0)
+    stub.command(stub.ESP_WRITE_REG, reset, wait_response=False, timeout=1)
+    time.sleep(0.35)
+
+
 def flash(targets, root, esptool):
     # Re-identify by silicon MAC. Never infer roles from port order.
     deadline = time.monotonic() + 20
@@ -75,19 +99,21 @@ def flash(targets, root, esptool):
         for port in found:
             chip = esptool.detect_chip(port=port, connect_mode="no_reset", connect_attempts=3)
             stack.callback(chip._port.close)
-            if chip.CHIP_NAME != "ESP32-S2":
-                raise OSError(f"{port}: expected ESP32-S2")
+            if chip.CHIP_NAME != "ESP32-S2" or not chip.uses_usb_otg():
+                raise OSError(f"{port}: expected ESP32-S2 USB-OTG")
             serial = bytes(chip.read_mac()).hex().upper()
             print(port, serial, flush=True)
             devices[serial] = chip
         if set(devices) != set(targets.values()):
             raise OSError("ROM MACs do not match the selected pair")
         for role, serial in targets.items():
-            args = ["--chip", "esp32s2", "--before", "no_reset", "--after", "hard_reset", "write_flash"]
+            args = ["--chip", "esp32s2", "--before", "no_reset", "--after", "no_reset_stub", "write_flash"]
             for address, stem in IMAGES:
                 args.extend([address, str(root / role / (stem + ".bin"))])
             print("Writing", role, serial, flush=True)
             esptool.main(args, esp=devices[serial])
+            print("Starting", role, serial, "via RTC system reset", flush=True)
+            start_application(devices[serial])
 
 
 def verify(targets):
@@ -105,7 +131,10 @@ def verify(targets):
                 last = "Waiting for wireless TCP"
         except (ValueError, OSError) as exc:
             last = str(exc)
-    raise TimeoutError(last)
+    raise TimeoutError(
+        f"Post-flash verification timed out: {last}. "
+        f"Running USB interfaces: {len(bridge.paths())}, download ports: {ports()}"
+    )
 
 
 def main():
