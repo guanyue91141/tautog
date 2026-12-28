@@ -14,6 +14,7 @@ mod proxy_browser;
 mod session;
 mod sharing;
 pub(super) mod terminal;
+pub(crate) mod transfer;
 use crate::wireless::{self, Board, Maintenance};
 use eframe::egui::*;
 pub(crate) use session::Config;
@@ -106,7 +107,7 @@ fn setup(ctx: &Context) {
     let paths = [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\malgun.ttf"]
         .map(std::path::PathBuf::from);
     #[cfg(target_os = "linux")]
-    let paths = [":lang=zh", ":charset=327f"].map(|pattern| {
+    let paths = [":lang=zh-cn:charset=4e2d", ":charset=327f"].map(|pattern| {
         std::path::PathBuf::from(
             device::cmd("fc-match")
                 .args(["-f", "%{file}", pattern])
@@ -185,6 +186,7 @@ enum Refresh {
 
 struct App {
     sharing: sharing::Sharing,
+    transfer: transfer::Panel,
     cfg: Config,
     info: device::Info,
     scan: Option<(Purpose, Scan)>,
@@ -207,7 +209,6 @@ struct App {
     vt: terminal::Screen,
     settings: Option<Config>,
     focus: bool,
-    started: Instant,
     log: VecDeque<String>,
     status: String,
     error: bool,
@@ -245,6 +246,7 @@ impl App {
         Self {
             cfg,
             sharing: Default::default(),
+            transfer: Default::default(),
             info: Default::default(),
             scan: None,
             adapter_result: None,
@@ -266,7 +268,6 @@ impl App {
             vt: Default::default(),
             settings: None,
             focus: false,
-            started: Instant::now(),
             log: VecDeque::new(),
             status: String::new(),
             error: false,
@@ -547,12 +548,14 @@ impl App {
         self.log_line(&s);
     }
     fn log_line(&mut self, s: &str) {
+        self.log_at(history::now(), s);
+    }
+    fn log_at(&mut self, ms: u64, s: &str) {
         if self.log.len() >= 160 {
             self.log.pop_front();
         }
-        let t = self.started.elapsed().as_secs();
         self.log
-            .push_back(format!("{:02}:{:02}    {}", t / 60, t % 60, s));
+            .push_back(format!("{}  {s}", history::timestamp(ms)));
     }
     fn setting(
         &mut self,
@@ -679,12 +682,12 @@ impl App {
                         }
                     }
                     Msg::Stats(st) => self.stats = st,
-                    Msg::Log(line) => {
+                    Msg::Log(ms, line) => {
                         if server {
-                            self.note(line, false);
-                        } else {
-                            self.log_line(&line);
+                            self.status.clone_from(&line);
+                            self.error = false;
                         }
+                        self.log_at(ms, &line);
                     }
                     Msg::OutputError(err) => {
                         self.log_line(&err);
@@ -698,6 +701,11 @@ impl App {
                         if self.active {
                             self.screen_published = !server;
                             self.proxy_ready = ev.proxy;
+                            if let Some(port) = self.job.as_mut().and_then(|s| s.desktop.take()) {
+                                self.transfer.connect(port, server, ctx);
+                            }
+                        } else {
+                            self.transfer.close();
                         }
                         if ev.end.is_none() {
                             let extra = match ev.proxy {
@@ -719,6 +727,7 @@ impl App {
                         }
                     }
                     Msg::Exit(reason, description) => {
+                        self.transfer.close();
                         self.job = None;
                         self.active = false;
                         self.proxy_ready = None;
@@ -761,6 +770,7 @@ impl App {
             self.supervisor.stop();
             self.pending_wireless_start = false;
             self.active = false;
+            self.transfer.close();
             if let Some(job) = &mut self.job {
                 job.stop();
                 self.note("正在关闭会话…", false);
@@ -1106,6 +1116,8 @@ impl App {
         ui.add_space(5.);
         ui.separator();
         ui.add_space(2.);
+        self.transfer.ui(ui);
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label(RichText::new("网络代理").size(15.).strong());
             if !self.cfg.server && self.cfg.proxy_enabled {
@@ -1769,6 +1781,7 @@ impl eframe::App for App {
             .frame(Frame::NONE.fill(Color32::from_rgb(242, 245, 250)))
             .show(ctx, |ui| {
                 if self.settings.is_some()
+                    || self.transfer.picking()
                     || self.blocked()
                     || self.maintaining.is_some()
                     || self.confirm_board.is_some()
@@ -1933,6 +1946,7 @@ impl eframe::App for App {
         self.parameters(ctx);
         self.share_windows(ctx);
         self.board_dialog(ctx);
+        self.transfer.dialog(ctx);
     }
 }
 
@@ -1987,14 +2001,18 @@ mod tests {
         app.begin_scan(Purpose::Action, rx);
         tx.send((device::Info::default(), Err("permission refused".into())))
             .unwrap();
-        events.send(Msg::Log("USB summary".into())).unwrap();
+        events.send(Msg::Log(123, "USB summary".into())).unwrap();
         events
             .send(Msg::OutputError("pipe failure".into()))
             .unwrap();
         app.poll(&ctx);
         assert_eq!(app.status, status);
         assert_eq!(app.adapter_result, Some(Err("permission refused".into())));
-        assert!(app.log.iter().any(|s| s.contains("USB summary")));
+        assert!(
+            app.log
+                .iter()
+                .any(|s| s == "1970-01-01 08:00:00.123  USB summary")
+        );
         assert_eq!(app.output_error.as_deref(), Some("pipe failure"));
         drop(events);
         app.poll(&ctx);

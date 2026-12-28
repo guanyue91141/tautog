@@ -147,17 +147,37 @@ impl Drop for StatsReporter {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Lane {
+    Proxy(StreamId),
+    #[cfg(feature = "gui")]
+    Desktop(u64),
+}
+
 struct QueueInner {
     closed: bool,
     finishing: Option<u8>,
     term_credit: usize,
     pending_credit: usize,
     high: VecDeque<Vec<u8>>,
-    low: HashMap<StreamId, VecDeque<Vec<u8>>>,
-    order: VecDeque<StreamId>,
+    low: HashMap<Lane, VecDeque<Vec<u8>>>,
+    order: VecDeque<Lane>,
+    #[cfg(feature = "gui")]
+    desktop: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
 }
 
 impl QueueInner {
+    fn bulk(&mut self, lane: Lane, frame: Vec<u8>) {
+        let entry = self.low.entry(lane).or_default();
+        entry.push_back(frame);
+        if entry.len() == 1 {
+            self.order.push_back(lane);
+        }
+    }
+    fn discard(&mut self, lane: Lane) {
+        self.low.remove(&lane);
+        self.order.retain(|x| *x != lane);
+    }
     fn seal(&mut self, kind: u8) {
         self.finishing = Some(kind);
         self.high.clear();
@@ -168,13 +188,86 @@ impl QueueInner {
     }
 }
 
-/// Priority scheduler: terminal data and proxy control frames always drain before proxy data chunks.
-/// Proxy data chunks are scheduled round-robin across active streams so no single stream starves others.
+/// Terminal and control records have priority. Proxy, file and clipboard
+/// chunks share the remaining bandwidth round-robin in disjoint lanes.
 #[derive(Clone)]
 pub struct MuxSender {
     // Input closes at shell EOF, independently of the final output drain.
     pty: Arc<Inbox>,
     inner: Arc<(Mutex<QueueInner>, Condvar)>,
+}
+
+#[cfg(feature = "gui")]
+impl MuxSender {
+    pub fn attach_desktop(&self, mut port: crate::stop_pipe::Port) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(384);
+        self.inner.0.lock().unwrap().desktop = Some(tx);
+        std::thread::spawn(move || {
+            for frame in rx {
+                if crate::desktop::write(&mut port.output, &frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let sender = self.clone();
+        std::thread::spawn(move || {
+            while let Ok(frame) = crate::desktop::read(&mut port.input) {
+                if !sender.enqueue_desktop(frame) {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn deliver_desktop(&self, frame: &[u8]) -> io::Result<()> {
+        use crate::desktop;
+        if !desktop::valid(frame) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "桌面传输帧无效"));
+        }
+        let mut q = self.inner.0.lock().unwrap();
+        if frame[0] == desktop::CANCEL {
+            q.discard(Lane::Desktop(desktop::id(frame)));
+            self.inner.1.notify_all();
+        }
+        match &q.desktop {
+            Some(tx) => tx
+                .try_send(frame.to_vec())
+                .map_err(|_| io::Error::other("桌面传输管道异常")),
+            None if frame[0] == desktop::STATE => Ok(()),
+            None => Err(io::Error::other("未连接桌面传输管道")),
+        }
+    }
+
+    fn enqueue_desktop(&self, frame: Vec<u8>) -> bool {
+        use crate::desktop;
+        let lane = Lane::Desktop(desktop::id(&frame));
+        let bulk = matches!(frame[0], desktop::DATA | desktop::FINISH);
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap();
+        while !q.closed
+            && q.finishing.is_none()
+            && if bulk {
+                q.low.get(&lane).is_some_and(|stream| stream.len() >= 128)
+            } else {
+                q.high.len() >= HIGH_LIMIT
+            }
+        {
+            q = cv.wait(q).unwrap();
+        }
+        if q.closed || q.finishing.is_some() {
+            return false;
+        }
+        if bulk {
+            q.bulk(lane, frame);
+        } else {
+            if frame[0] == desktop::CANCEL {
+                q.discard(lane);
+            }
+            q.high.push_back(frame);
+        }
+        cv.notify_all();
+        true
+    }
 }
 
 impl MuxSender {
@@ -190,6 +283,8 @@ impl MuxSender {
                     high: VecDeque::new(),
                     low: HashMap::new(),
                     order: VecDeque::new(),
+                    #[cfg(feature = "gui")]
+                    desktop: None,
                 }),
                 Condvar::new(),
             )),
@@ -334,11 +429,7 @@ impl MuxSender {
         if high {
             q.high.push_back(frame);
         } else {
-            let entry = q.low.entry(id).or_default();
-            entry.push_back(frame);
-            if entry.len() == 1 {
-                q.order.push_back(id);
-            }
+            q.bulk(Lane::Proxy(id), frame);
         }
         cv.notify_all();
         Ok(())
@@ -372,9 +463,8 @@ impl MuxSender {
     pub fn drop_stream(&self, id: StreamId) {
         let (lock, cv) = &*self.inner;
         let mut q = lock.lock().unwrap();
-        q.low.remove(&id);
+        q.discard(Lane::Proxy(id));
         cv.notify_all();
-        q.order.retain(|x| *x != id);
     }
 
     pub fn stop(&self) {
@@ -441,6 +531,8 @@ impl MuxSender {
         let (lock, cv) = &*self.inner;
         let mut q = lock.lock().unwrap();
         q.closed = true;
+        #[cfg(feature = "gui")]
+        q.desktop.take();
         q.high.clear();
         q.low.clear();
         q.order.clear();

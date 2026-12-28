@@ -1,6 +1,7 @@
 //! Local transcript of visible terminal text and submitted public commands.
 //! The writer never sees raw keyboard events or the Bluetooth handshake.
 use super::session::config_file;
+use ::time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use eframe::egui::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,30 +13,36 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn timestamp(ms: u64) -> String {
-    // Gregorian civil date in UTC, with March as the first month.
-    let z = ms / 86400000 + 719468;
-    let era = z / 146097;
-    let day = z % 146097;
-    let y = (day - day / 1460 + day / 36524 - day / 146096) / 365;
-    let doy = day - (365 * y + y / 4 - y / 100);
-    let m = (5 * doy + 2) / 153;
-    let d = doy - (153 * m + 2) / 5 + 1;
-    let year = era * 400 + y + u64::from(m >= 10);
-    let month = if m < 10 { m + 3 } else { m - 9 };
+const BEIJING: UtcOffset = match UtcOffset::from_hms(8, 0, 0) {
+    Ok(offset) => offset,
+    Err(_) => unreachable!(),
+};
+fn local(ms: u64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+        .to_offset(BEIJING)
+}
+fn stamp(t: OffsetDateTime) -> String {
     format!(
-        "{year:04}-{month:02}-{d:02} {:02}:{:02}:{:02}.{:03}Z",
-        ms / 3600000 % 24,
-        ms / 60000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
+        "{} {:02}:{:02}:{:02}.{:03}",
+        t.date(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
     )
+}
+pub(super) fn timestamp(ms: u64) -> String {
+    stamp(local(ms))
+}
+fn stored_time(t: OffsetDateTime) -> String {
+    format!("{}+08:00", stamp(t))
 }
 fn directory() -> io::Result<PathBuf> {
     let path = config_file()
@@ -134,7 +141,10 @@ impl Row {
     fn line(&self) -> String {
         format!(
             "{} [{}] [{}] {}",
-            self.time, self.source, self.kind, self.text
+            self.time.trim_end_matches("+08:00"),
+            self.source,
+            self.kind,
+            self.text
         )
     }
 }
@@ -148,19 +158,20 @@ fn persist(
     let mut part = 0;
     let mut writer = None;
     let mut size = 0;
-    let mut day = u64::MAX;
+    let mut day = None;
     for Event(ms, source, kind, text) in rx {
-        if day != ms / 86400000 || size >= 8 * 1024 * 1024 || writer.is_none() {
-            if day != ms / 86400000 {
+        let at = local(ms);
+        if day != Some(at.date()) || size >= 8 * 1024 * 1024 || writer.is_none() {
+            if day != Some(at.date()) {
                 *warning.lock().unwrap() = clean(dir).err().map(|e| format!("历史清理失败 · {e}"));
             }
-            day = ms / 86400000;
+            day = Some(at.date());
             part += 1;
             writer = Some(create(&dir.join(format!("session-{id}-{part:06}.jsonl")))?);
             size = 0;
         }
         let mut bytes = serde_json::to_vec(&Row {
-            time: timestamp(ms),
+            time: stored_time(at),
             session: id.clone(),
             source: source.into(),
             kind: kind.into(),
@@ -181,11 +192,11 @@ pub struct Journal {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Journal {
-    pub fn diagnostic(&mut self, line: &str) {
+    pub fn diagnostic(&mut self, ms: u64, line: &str) {
         // The server also prints proxy destinations on stderr. Persist only
         // transport counters and stream failures, never arbitrary log lines.
         if line.starts_with("USB IN 提交 ") || line.starts_with("代理流 #") {
-            self.record("系统", "诊断", line);
+            self.record_at(ms, "系统", "诊断", line);
         }
     }
     pub fn finish(&mut self, reason: &str) {
@@ -227,10 +238,13 @@ impl Journal {
         }
     }
     pub fn record(&mut self, source: &'static str, kind: &'static str, text: &str) {
+        self.record_at(now(), source, kind, text)
+    }
+    fn record_at(&mut self, ms: u64, source: &'static str, kind: &'static str, text: &str) {
         if !self.paused
             && let Some(tx) = &self.sender
             && tx
-                .try_send(Event(now(), source, kind, text.to_string()))
+                .try_send(Event(ms, source, kind, text.to_string()))
                 .is_err()
         {
             self.sender = None;
@@ -308,7 +322,15 @@ fn scan_rows(dir: &Path, q: &Query, mut dest: Option<(&mut File, &str)>) -> io::
         result.count += 1;
         if let Some((out, ext)) = &mut dest {
             if *ext == "txt" {
-                writeln!(out, "[{}] {}", row.session, row.line())?
+                writeln!(
+                    out,
+                    "[{}] {} +08:00 [{}] [{}] {}",
+                    row.session,
+                    row.time.trim_end_matches("+08:00"),
+                    row.source,
+                    row.kind,
+                    row.text
+                )?
             } else {
                 serde_json::to_writer(&mut **out, row)?;
                 out.write_all(b"\n")?
@@ -340,6 +362,12 @@ fn scan_rows(dir: &Path, q: &Query, mut dest: Option<(&mut File, &str)>) -> io::
                     .starts_with(b"{")
                     .then(|| serde_json::from_slice::<Row>(&buf).ok())
                     .flatten()
+                    .and_then(|mut row| {
+                        // Normalize the instant before date filtering and line reassembly.
+                        let at = OffsetDateTime::parse(&row.time, &Rfc3339).ok()?;
+                        row.time = stored_time(at.checked_to_offset(BEIJING)?);
+                        Some(row)
+                    })
             };
             let Some(row) = row else {
                 if let Some(last) = pending.take() {
@@ -456,7 +484,7 @@ impl Browser {
             }
         }
         let mut open = true;
-        Window::new("会话历史 · UTC").open(&mut open).default_size([820.,490.]).show(ctx,|ui|{
+        Window::new("会话历史 · 北京时间 (UTC+8)").open(&mut open).default_size([820.,490.]).show(ctx,|ui|{
             ui.label("服务端记录系统事件。客户端还记录可见回显和输出，可能含敏感文本。导出文件请自行保管。");
             ui.add_enabled_ui(self.wait.is_none(), |ui|{
                 ui.horizontal_wrapped(|ui|{
@@ -571,11 +599,11 @@ mod tests {
         {
             let mut j = Journal::default();
             j.open(dir.clone());
-            j.diagnostic("代理连接 #7  private.test:443");
-            j.diagnostic("USB IN 提交 123");
-            j.diagnostic("代理流 #7 发送转发停滞 60 秒");
+            j.diagnostic(now(), "代理连接 #7  private.test:443");
+            j.diagnostic(now(), "USB IN 提交 123");
+            j.diagnostic(now(), "代理流 #7 发送转发停滞 60 秒");
             j.toggle();
-            j.diagnostic("代理流 #8 paused");
+            j.diagnostic(now(), "代理流 #8 paused");
             j.toggle();
             j.finish("无线链路已断开 · 原因 10");
         }
@@ -589,8 +617,57 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
     #[test]
+    fn beijing_midnight_rotates_and_normalizes_before_filter_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let at = |s| OffsetDateTime::parse(s, &Rfc3339).unwrap().unix_timestamp() as u64 * 1000;
+        let midnight = at("2026-12-31T16:00:00Z");
+        for (ms, text) in [
+            (midnight - 1, "年末"),
+            (midnight, "新年"),
+            (midnight + 8 * 3600000, "早上"),
+        ] {
+            tx.send(Event(ms, "人工", "输出", text.into())).unwrap();
+        }
+        drop(tx);
+        persist(dir.path(), rx, &Mutex::default()).unwrap();
+        let paths = files(dir.path()).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(
+            fs::read_to_string(&paths[0])
+                .unwrap()
+                .contains("2026-12-31 23:59:59.999+08:00")
+        );
+        let old = dir.path().join("session-utc.jsonl");
+        let raw = r#"{"time":"2026-12-31 16:00:01.012Z","session":"a","source":"系统","kind":"记录","text":"旧记录"}"#;
+        fs::write(&old, format!("{raw}\n")).unwrap();
+        let q = Query {
+            date: "2027-01-01".into(),
+            ..Default::default()
+        };
+        for ext in [None, Some("txt"), Some("jsonl")] {
+            let result = search(dir.path(), &q, ext).unwrap();
+            assert_eq!(result.count, 2);
+            assert!(result.lines[0].contains("新年早上"));
+            assert!(result.lines[1].contains("2027-01-01 00:00:01.012"));
+        }
+        for file in fs::read_dir(dir.path()).unwrap().flatten() {
+            if file.file_name().to_string_lossy().starts_with("export-") {
+                let body = fs::read_to_string(file.path()).unwrap();
+                assert!(
+                    body.contains("+08:00") && body.contains("旧记录") && !body.contains("年末")
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(old).unwrap(), format!("{raw}\n"));
+        assert_eq!(
+            timestamp(at("2024-02-29T16:00:00Z")),
+            "2024-03-01 00:00:00.000"
+        );
+    }
+    #[test]
     fn visible_only_and_export() {
-        assert_eq!(timestamp(0), "1970-01-01 00:00:00.000Z");
+        assert_eq!(timestamp(0), "1970-01-01 08:00:00.000");
         let dir = std::env::temp_dir().join(format!("tautog-{:016x}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         {

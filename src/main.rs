@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 use std::{env, io};
 
+mod desktop;
 #[cfg(feature = "gui")]
 mod gui;
 mod lifecycle;

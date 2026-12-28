@@ -43,6 +43,18 @@ cargo test --release --locked --no-default-features
 
 完整测试会使用本机伪终端、管道和回环连接。无界面测试可以检查通信层。真机测试另见[测试矩阵](交付/真机测试方案.md)。
 
+以下命令单独运行每个方向 100 MiB 的代理回环测试。
+
+```sh
+cargo test --release --locked large_proxy_transfer -- --ignored --test-threads=1
+```
+
+Linux 剪贴板测试会写入测试文字和图片。安装 Xvfb 与 xauth 后，使用独立显示器运行，避免改动工作桌面的剪贴板。
+
+```sh
+xvfb-run -a sh -c 'unset WAYLAND_DISPLAY && TAUTOG_ISOLATED_X11="$DISPLAY" cargo test --release --locked isolated_x11_text_png_pause_and_no_echo -- --ignored --test-threads=1'
+```
+
 ## S2 Mini 固件
 
 安装 PlatformIO Core、Python 3 和主机端 GCC。Windows 建议使用纯英文短路径。进入 [S2-Mini-Bridge](S2-Mini-Bridge/README.md)，已有配对文件时将 TAUTOG_PAIR_HEADER 设为其绝对路径。首次部署按说明生成私有配对文件。执行 `pio run` 同时构建 AP 与 Station，在同一会话中打包。

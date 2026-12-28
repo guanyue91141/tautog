@@ -243,13 +243,14 @@ impl Config {
 pub enum Msg {
     InputError(super::input::InputError),
     OutputError(String),
-    Log(String),
+    Log(u64, String),
     Stats(SessionStats),
     State(Event),
     Exit(End, String),
 }
 pub struct Session {
     child: Child,
+    pub desktop: Option<crate::stop_pipe::Port>,
     stop_writer: Option<io::PipeWriter>,
     pub id: u64,
     outcome: Option<(End, String)>,
@@ -277,6 +278,7 @@ impl Session {
         (
             Self {
                 child,
+                desktop: None,
                 stop_writer: None,
                 id,
                 outcome: None,
@@ -305,7 +307,7 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, stop_writer) = crate::stop_pipe::spawn(
+        let (mut child, stop_writer, desktop) = crate::stop_pipe::spawn(
             &mut command,
             if cfg.wireless { b"" } else { pin.as_bytes() },
         )?;
@@ -395,8 +397,14 @@ impl Session {
                     latest = Some((stats.total, stats.tx, stats.rx));
                     Msg::Stats(stats)
                 } else {
-                    diagnostics.1.lock().unwrap().journal().diagnostic(trimmed);
-                    Msg::Log(trimmed.to_owned())
+                    let ms = super::history::now();
+                    diagnostics
+                        .1
+                        .lock()
+                        .unwrap()
+                        .journal()
+                        .diagnostic(ms, trimmed);
+                    Msg::Log(ms, trimmed.to_owned())
                 };
                 // Reserve reliable delivery for lifecycle events. Telemetry
                 // and logs must never stop the worker when painting pauses.
@@ -419,6 +427,7 @@ impl Session {
         });
         Ok(Self {
             child,
+            desktop: Some(desktop),
             stop_writer: Some(stop_writer),
             id,
             outcome: None,

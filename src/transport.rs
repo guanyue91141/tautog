@@ -19,8 +19,8 @@ type Cipher = Arc<Mutex<snow::TransportState>>;
 const MAX: usize = 8192;
 use crate::proxy::{FRAME_ACK, FRAME_END, FRAME_TERM_WINDOW, PtyInput};
 const S2_PROLOGUE: &[u8] = b"tautog/s2/v3.3";
-const PROTO_TERM: &[u8] = b"terminal";
-const PROTO_MUX: &[u8] = b"tautog/mux/v6";
+const PROTO_TERM: &[u8] = b"tautog/mux/v7";
+const PROTO_MUX: &[u8] = b"tautog/mux/v7+proxy";
 
 enum SessionMode {
     Terminal,
@@ -319,6 +319,15 @@ fn run_mux<R: Read, W: Write + Send + 'static>(
                     break Err(e);
                 }
             }
+            #[cfg(feature = "gui")]
+            crate::desktop::STATE..=crate::desktop::CANCEL => {
+                if let Err(err) = sender.deliver_desktop(&buf[..n]) {
+                    break Err(err);
+                }
+            }
+            // A headless endpoint never announces a desktop of its own.
+            #[cfg(not(feature = "gui"))]
+            crate::desktop::STATE if crate::desktop::valid(&buf[..n]) => {}
             _ => break Err(io::Error::new(io::ErrorKind::InvalidData, "未知的会话消息")),
         }
     };
@@ -400,6 +409,8 @@ impl Link for Connection {
 type Outcome = (End, String);
 #[derive(Default)]
 struct Cancellation {
+    #[cfg(feature = "gui")]
+    desktop: Mutex<Option<crate::stop_pipe::Port>>,
     first: OnceLock<Outcome>,
     handle: Mutex<Option<Connection>>,
     active: Mutex<Option<MuxSender>>,
@@ -724,9 +735,11 @@ impl SessionRuntime {
         let close = close && self.stop_pipe.is_none();
         #[cfg(feature = "gui")]
         if let Some(pipe) = self.stop_pipe {
+            *cancel.desktop.lock().unwrap() = Some(pipe.desktop);
+            let mut reader = pipe.stop;
             let stop = cancel.clone();
             thread::spawn(move || {
-                pipe.wait();
+                let _ = reader.read_exact(&mut [0]);
                 stop.request_stop();
             });
         }
@@ -820,6 +833,10 @@ fn pump<R: Read + Send + 'static, W: Write + Send + 'static>(
     let stats = Arc::new(Stats::default());
     let _reporter = std::env::var_os("TAUTOG_SESSION").map(|_| StatsReporter::start(stats.clone()));
     let sender = MuxSender::new();
+    #[cfg(feature = "gui")]
+    if let Some(port) = cancel.desktop.lock().unwrap().take() {
+        sender.attach_desktop(port);
+    }
     let hub = ProxyHub::new(sender.clone(), stats, allowed == Some(true), server, kib);
     if let Some(listener) = streams.listener {
         hub.clone().serve_socks_listener(listener)?;
@@ -987,6 +1004,122 @@ fn terminal(
 mod tests {
     use super::*;
     use std::net::TcpStream;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn desktop_files_clipboard_and_terminal_encrypted_with_and_without_proxy() {
+        struct Terminal(mpsc::Sender<Vec<u8>>);
+        impl Write for Terminal {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (requested, allowed) in [(false, false), (true, false), (true, true)] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let server = listener.accept().unwrap().0;
+            let (tx, rx) = mpsc::channel();
+            let socks = allowed.then(|| TcpListener::bind(("127.0.0.1", 0)).unwrap());
+            let address = socks.as_ref().map(|l| l.local_addr().unwrap());
+            let peer = |mut stream: TcpStream, server: bool| {
+                let (gui, worker) = crate::stop_pipe::ports().unwrap();
+                let sender = MuxSender::new();
+                let outgoing = sender.clone();
+                let tx = tx.clone();
+                let listener = (!server)
+                    .then(|| socks.as_ref().map(|l| l.try_clone().unwrap()))
+                    .flatten();
+                let join = thread::spawn(move || {
+                    stream.set_nodelay(true).unwrap();
+                    let (key, mode) = noise(
+                        &mut stream,
+                        &[39; 32],
+                        S2_PROLOGUE,
+                        server,
+                        if server { allowed } else { requested },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        matches!(mode, SessionMode::Mux { allow_proxy: true }),
+                        requested && allowed
+                    );
+                    let writer = stream.try_clone().unwrap();
+                    let shutdown = Arc::new(stream.try_clone().unwrap());
+                    sender.attach_desktop(worker);
+                    let hub = ProxyHub::new(
+                        sender.clone(),
+                        Arc::default(),
+                        requested && allowed,
+                        server,
+                        8,
+                    );
+                    if let Some(listener) = listener {
+                        hub.clone().serve_socks_listener(listener).unwrap();
+                    }
+                    run_mux(stream, writer, key, sender, hub, Terminal(tx), move || {
+                        let _ = shutdown.shutdown(std::net::Shutdown::Both);
+                    })
+                });
+                (gui, outgoing, join)
+            };
+            let (a, send, client_thread) = peer(client, false);
+            let (b, _, server_thread) = peer(server, true);
+            crate::gui::transfer::exercise_duplex([a, b], || {
+                let proxy = address.map(|address| {
+                    thread::spawn(move || {
+                        let dest = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                        let mut tcp = TcpStream::connect(address).unwrap();
+                        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                        tcp.set_write_timeout(Some(Duration::from_secs(10)))
+                            .unwrap();
+                        tcp.write_all(&[5, 1, 0]).unwrap();
+                        let mut reply = [0; 10];
+                        tcp.read_exact(&mut reply[..2]).unwrap();
+                        assert_eq!(reply[..2], [5, 0]);
+                        let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+                        req.extend(dest.local_addr().unwrap().port().to_be_bytes());
+                        tcp.write_all(&req).unwrap();
+                        tcp.read_exact(&mut reply).unwrap();
+                        assert_eq!(reply[..2], [5, 0]);
+                        let mut sink = dest.accept().unwrap().0;
+                        let upload = thread::spawn(move || {
+                            tcp.write_all(&vec![0x41; 4 * 1024 * 1024]).unwrap();
+                            tcp.shutdown(std::net::Shutdown::Write).unwrap();
+                            let mut ack = [0; 2];
+                            tcp.read_exact(&mut ack).unwrap();
+                            assert_eq!(&ack, b"ok");
+                        });
+                        sink.set_read_timeout(Some(Duration::from_secs(10)))
+                            .unwrap();
+                        let mut buf = Vec::new();
+                        sink.read_to_end(&mut buf).unwrap();
+                        assert_eq!(buf.len(), 4 * 1024 * 1024);
+                        assert!(buf.iter().all(|&v| v == 0x41));
+                        sink.write_all(b"ok").unwrap();
+                        upload.join().unwrap();
+                    })
+                });
+                for _ in 0..8 {
+                    thread::sleep(Duration::from_millis(12));
+                    assert!(send.send_term(b"terminal"));
+                    assert_eq!(
+                        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                        b"terminal"
+                    );
+                }
+                if let Some(proxy) = proxy {
+                    proxy.join().unwrap();
+                }
+            });
+            send.stop();
+            client_thread.join().unwrap().unwrap();
+            server_thread.join().unwrap().unwrap();
+        }
+    }
 
     #[test]
     fn terminal_read_failure_does_not_send_normal_end() {
@@ -1920,6 +2053,10 @@ mod tests {
         let SessionMode::Mux { allow_proxy: true } = c_mode else {
             panic!("expected client mux with proxy");
         };
+        // A GUI peer announces its clipboard status even if the listener
+        // has no desktop. That must leave both terminal and SOCKS5 usable.
+        let state = crate::desktop::frame(crate::desktop::STATE, 1, &[1]);
+        send_record(&mut c, &c_key, &state).unwrap();
         let socks_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let socks_addr = socks_listener.local_addr().unwrap();
         let c_writer = c.try_clone().unwrap();

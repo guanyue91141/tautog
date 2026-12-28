@@ -8,5 +8,6 @@
 /交付/*/S2-Mini-Bridge-pair*.zip
 /交付/*/SHA256SUMS.txt
 /交付/tautog-*.zip
+/交付/tautog-linux-amd64-*.tar.gz
 /agent/__pycache__/
 /agent/.venv/
