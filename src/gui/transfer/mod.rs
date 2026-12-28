@@ -3,6 +3,7 @@
 mod clipboard;
 mod engine;
 mod panel;
+mod picker;
 mod storage;
 
 use crate::{desktop, stop_pipe::Port};

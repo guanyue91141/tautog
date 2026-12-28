@@ -4,7 +4,7 @@
 
 ## 桌面程序
 
-安装支持 Rust 2024 edition 的近期稳定版 Rust 和对应平台的链接工具。Windows 可用 MSVC 构建工具或与 Rust 工具链匹配的 MinGW。Linux 需要 C 编译器及常用开发工具。图形和蓝牙运行环境见[使用说明](交付/使用说明.md)。
+安装近期稳定版 Rust 和对应平台的链接工具。Windows 图形版的系统文件选择器依赖 `windows-pickers`，需要 Rust 1.95 或更新版本，可用 MSVC 构建工具或与 Rust 工具链匹配的 MinGW。Linux 需要 C 编译器及常用开发工具。图形和蓝牙运行环境见[使用说明](交付/使用说明.md)。
 
 ```sh
 git clone https://github.com/guanyue91141/tautog.git
@@ -48,6 +48,14 @@ cargo test --release --locked --no-default-features
 ```sh
 cargo test --release --locked large_proxy_transfer -- --ignored --test-threads=1
 ```
+
+系统文件选择框测试需要图形桌面。准备一个只含 `A 1.txt` 和 `中文 #2.txt` 的目录，将环境变量 `TAUTOG_PICKER_TEST_DIR` 设为该目录的绝对路径。在 Windows、UOS Deepin 或带文件选择服务的 Linux 桌面中运行以下命令。
+
+```sh
+cargo test --release --locked native_multiselect_cancel_and_disconnect -- --ignored --test-threads=1
+```
+
+第一次在系统选择框中选中这两个文件并确认，第二次取消，第三次保持窗口打开。测试会在约 3 秒后模拟断开连接并检查选择框是否关闭。测试只核对路径，不发送文件。
 
 Linux 剪贴板测试会写入测试文字和图片。安装 Xvfb 与 xauth 后，使用独立显示器运行，避免改动工作桌面的剪贴板。
 

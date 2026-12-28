@@ -1,6 +1,6 @@
 [package]
 name = "bt-ssh"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 
 [features]
@@ -8,18 +8,20 @@ default = ["gui"]
 gui = [
     "dep:unicode-width", "dep:vte", "dep:hmac", "dep:sha2",
     "dep:arboard", "dep:image", "dep:directories", "dep:tempfile", "dep:time",
-    "dep:egui-file-dialog", "dep:x11rb", "windows-sys/Win32_System_DataExchange",
+    "dep:windows-pickers", "dep:windows-core", "windows-sys/Win32_System_DataExchange",
+    "dep:x11rb", "dep:zbus", "dep:futures-lite", "dep:async-channel", "dep:async-io", "dep:url",
     "dep:eframe", "dep:egui-winit", "dep:vt100", "dep:raw-window-handle", "dep:rustix",
     "windows-sys/Win32_UI_WindowsAndMessaging","windows-sys/Win32_System_RemoteDesktop",
 ]
 
 [dependencies]
+async-channel = { version = "2", optional = true }
 arboard = { version = "3.7", features = ["wayland-data-control"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 directories = { version = "6", optional = true }
 tempfile = { version = "3", optional = true }
 time = { version = "0.3", features = ["parsing"], optional = true }
-egui-file-dialog = { version = "0.9", default-features = false, optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 unicode-width = {version="0.2",optional=true}
 vte = { version = "0.15", optional = true }
 hmac = { version = "0.12", optional = true }
@@ -39,12 +41,17 @@ vt100 = { version = "0.16", optional = true }
 strip = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-io = { version = "2", optional = true }
+futures-lite = { version = "2", optional = true }
+url = { version = "2", optional = true }
+zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
 x11rb = { version = "0.13", features = ["xfixes"], optional = true }
 libc = "0.2"
 rustix = { version = "1.1", optional = true, features = ["net", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = { version = "0.6", optional = true }
+windows-core = { version = "0.101", optional = true }
+windows-pickers = { version = "0.101", default-features = false, optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Bluetooth", "Win32_Networking_WinSock", "Win32_System_Power",
     "Win32_Devices_Usb", "Win32_Devices_DeviceAndDriverInstallation",

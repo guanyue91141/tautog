@@ -1,13 +1,16 @@
-use super::{Command, Session, engine::Progress};
+use super::{Command, Session, engine::Progress, picker};
 use crate::gui::{BLUE, INK, PALE, SUB, format_bytes, format_rate, styled_button};
 use eframe::egui::*;
-use egui_file_dialog::{DialogState, FileDialog, FileDialogLabels};
 use std::{path::PathBuf, thread};
 
 const BAD: Color32 = Color32::from_rgb(176, 55, 51);
+enum Picker {
+    Requested,
+    Open(async_channel::Receiver<picker::Selection>),
+}
 pub(crate) struct Panel {
     session: Option<Session>,
-    picker: Option<Box<FileDialog>>,
+    picker: Option<Picker>,
     enabled: bool,
     notice: String,
 }
@@ -24,12 +27,14 @@ impl Default for Panel {
 impl Panel {
     pub fn connect(&mut self, port: crate::stop_pipe::Port, server: bool, ctx: &Context) {
         self.close();
-        self.notice.clear();
         self.session = Some(Session::start(port, server, self.enabled, ctx.clone()));
     }
     pub fn close(&mut self) {
+        // Dropping the receiver cancels the OS dialog. A late selection can
+        // never reach a different session, even after an immediate reconnect.
         self.picker = None;
         self.session = None;
+        self.notice.clear();
     }
     pub fn picking(&self) -> bool {
         self.picker.is_some()
@@ -44,16 +49,37 @@ impl Panel {
         self.notice.clear();
         true
     }
-    pub fn dialog(&mut self, ctx: &Context) {
-        let Some(dialog) = &mut self.picker else {
-            return;
+    pub fn poll_picker(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        self.poll_with(|| picker::open(ctx, frame));
+    }
+    fn poll_with(
+        &mut self,
+        open: impl FnOnce() -> std::io::Result<async_channel::Receiver<picker::Selection>>,
+    ) {
+        let result = match self.picker.as_ref() {
+            None => return,
+            Some(Picker::Requested) => match open() {
+                Ok(rx) => {
+                    self.picker = Some(Picker::Open(rx));
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            Some(Picker::Open(rx)) => match rx.try_recv() {
+                Ok(result) => result,
+                Err(async_channel::TryRecvError::Empty) => return,
+                Err(async_channel::TryRecvError::Closed) => {
+                    Err(std::io::Error::other("系统文件选择器意外退出"))
+                }
+            },
         };
-        dialog.update(ctx);
-        if let Some(paths) = dialog.take_picked_multiple() {
-            self.picker = None;
-            self.submit(Command::Send(paths));
-        } else if dialog.state() != DialogState::Open {
-            self.picker = None;
+        self.picker = None;
+        match result {
+            Ok(paths) if !paths.is_empty() => {
+                self.submit(Command::Send(paths));
+            }
+            Ok(_) => (),
+            Err(e) => self.notice = format!("无法选择文件 · {e}"),
         }
     }
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -64,7 +90,10 @@ impl Panel {
             .unwrap_or_default();
         let view = &snapshot.view;
         let ready = view.ready && snapshot.failure.is_none();
-        let available = ready && view.send.id.is_none();
+        if !ready {
+            self.picker = None;
+        }
+        let available = ready && view.send.id.is_none() && !self.picking();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -72,16 +101,17 @@ impl Panel {
                     styled_button("发送文件", false).min_size(vec2(108., 32.)),
                 )
                 .on_hover_text("可多选，按顺序发送。对端自动保存到程序目录。")
-                .on_disabled_hover_text(if ready {
+                .on_disabled_hover_text(if self.picking() {
+                    "请在系统窗口中选择文件"
+                } else if ready {
                     "文件正在发送"
                 } else {
                     "连接到对端桌面后可用"
                 })
                 .clicked()
             {
-                let mut dialog = Box::new(file_dialog());
-                dialog.pick_multiple();
-                self.picker = Some(dialog);
+                self.notice.clear();
+                self.picker = Some(Picker::Requested);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut enabled = self.enabled;
@@ -227,39 +257,6 @@ fn open_folder(path: PathBuf) {
     });
 }
 
-fn file_dialog() -> FileDialog {
-    FileDialog::new()
-        .as_modal(true)
-        .show_new_folder_button(false)
-        .default_size([700., 450.])
-        .labels(FileDialogLabels {
-            title_select_multiple: "发送文件 · 按 Ctrl 或 Shift 多选".into(),
-            cancel: "取消".into(),
-            reload: "刷新".into(),
-            show_hidden: "显示隐藏文件".into(),
-            show_system_files: "显示系统文件".into(),
-            heading_pinned: "收藏".into(),
-            heading_places: "常用位置".into(),
-            heading_devices: "磁盘".into(),
-            heading_removable_devices: "移动设备".into(),
-            home_dir: "主目录".into(),
-            desktop_dir: "桌面".into(),
-            documents_dir: "文档".into(),
-            downloads_dir: "下载".into(),
-            audio_dir: "音乐".into(),
-            pictures_dir: "图片".into(),
-            videos_dir: "视频".into(),
-            pin_folder: "收藏目录".into(),
-            unpin_folder: "取消收藏".into(),
-            selected_items: "已选择".into(),
-            file_name: "文件名".into(),
-            file_filter_all_files: "全部文件".into(),
-            open_button: "发送".into(),
-            cancel_button: "取消".into(),
-            ..Default::default()
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +292,6 @@ mod tests {
                                 .show(ui, |ui| panel.ui(ui));
                         });
                     });
-                    panel.dialog(ctx);
                 },
             );
         }
@@ -323,8 +319,47 @@ mod tests {
         assert!(!panel.enabled);
         click(&mut panel, &ctx, send);
         assert!(panel.picking());
+        let (tx, rx) = async_channel::bounded(1);
+        panel.poll_with(|| Ok(rx));
+        panel.poll_with(|| panic!("重复打开文件选择器"));
         panel.close();
+        assert!(tx.is_closed());
+        assert!(tx.try_send(Ok(vec!["过期选择.txt".into()])).is_err());
         assert!(!panel.picking() && !panel.enabled);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn picker_forwards_one_batch_and_ignores_cancel_or_failure() {
+        let (control, commands) = mpsc::sync_channel(16);
+        let mut panel = Panel {
+            session: Some(Session {
+                control,
+                status: Arc::default(),
+                mailbox: Mailbox::default(),
+                live: Arc::new(true.into()),
+            }),
+            ..Default::default()
+        };
+        let files = vec![PathBuf::from("第一份 #1.png"), PathBuf::from("另一份.txt")];
+        for result in [
+            Ok(Vec::new()),
+            Err(std::io::Error::other("不可用")),
+            Ok(files.clone()),
+        ] {
+            let (tx, rx) = async_channel::bounded(1);
+            panel.picker = Some(Picker::Requested);
+            panel.poll_with(|| Ok(rx));
+            let failed = result.is_err();
+            let send = result.as_ref().is_ok_and(|p| !p.is_empty());
+            tx.try_send(result).unwrap();
+            panel.poll_with(|| unreachable!());
+            assert!(!panel.picking());
+            assert_eq!(!panel.notice.is_empty(), failed);
+            if send {
+                assert!(matches!(commands.try_recv(), Ok(Command::Send(batch)) if batch == files));
+            }
+            assert!(commands.try_recv().is_err());
+        }
     }
 }

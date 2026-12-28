@@ -1739,7 +1739,7 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         // Do not start discovery or auto-save until the user resolves a load failure.
         if let Some(err) = &self.load_error {
             let mut retry = false;
@@ -1946,7 +1946,7 @@ impl eframe::App for App {
         self.parameters(ctx);
         self.share_windows(ctx);
         self.board_dialog(ctx);
-        self.transfer.dialog(ctx);
+        self.transfer.poll_picker(ctx, frame);
     }
 }
 
