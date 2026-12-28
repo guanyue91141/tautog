@@ -338,6 +338,9 @@ bool transfer(int fd, bridge_buffers_t *buffers)
     if (measuring) perf_sample(true);
     uint8_t reason = session_end(tud_mounted() && !tud_suspended() ? END_TCP : END_USB);
     report_link(NULL, NULL);
+    // Maintenance can reset either end of an idle TCP connection. Keep the
+    // live reason in DIAG, but never overwrite the last transfer fault with it.
+    if (reason == END_TCP_ERROR && !started) return false;
     // A 5 s host read timeout may abort before the 15 s firmware stall timer.
     // Capture only sustained blockage, not a user cancelling a healthy transfer.
     if (reason != END_ABORT ||

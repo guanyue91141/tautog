@@ -151,6 +151,7 @@ int main(void){
 monitor = body("main.c")
 supervision = (monitor[monitor.index("static TaskHandle_t supervisor;"):monitor.index("static void bridge(")]
                + "static void supervisor_loop(void){\n"
+               + monitor[monitor.index("    ESP_ERROR_CHECK(esp_register_shutdown_handler"):monitor.index("    usb_start();")]
                + monitor[monitor.index("    esp_task_wdt_config_t wdt"):monitor.index("// EP 0x81")])
 monitor_stubs = r"""
 #include <stdint.h>
@@ -179,8 +180,17 @@ static jmp_buf env;
 #define usbd_defer_func(f,a,isr) f(a)
 #define vTaskDelay(n) (suspended_ms+=(n))
 #define tud_disconnect() (assert(suspended_ms==50), ++disconnected)
-#define REG_SET_BIT(r,b) (assert(disconnected && suspended_ms==250), ++force)
-#define esp_restart() longjmp(env,1)
+static unsigned usb_step;
+static void (*shutdown_cb)(void);
+#define esp_register_shutdown_handler(f) (shutdown_cb=(f), 0)
+#define dcd_int_disable(port) (assert((port)==0 && disconnected && suspended_ms==250 && usb_step==0), ++usb_step)
+#define PERIPH_USB_MODULE 7
+#define periph_ll_reset(p) (assert((p)==PERIPH_USB_MODULE && usb_step==1), ++usb_step)
+#define periph_ll_enable_clk_clear_rst(p) (assert((p)==PERIPH_USB_MODULE && usb_step==2), ++usb_step)
+#define RTC_CNTL_OPTION1_REG 9
+#define RTC_CNTL_FORCE_DOWNLOAD_BOOT 1
+#define REG_WRITE(r,b) (assert((r)==9 && (b)==1 && usb_step==3), ++force)
+#define esp_restart() (shutdown_cb(), longjmp(env,1))
 static int xTaskNotifyWait(unsigned start, unsigned end, uint32_t *op, unsigned timeout) {
     assert(start==0 && end==UINT32_MAX && timeout==1000 && ++wait_count<=3);
     *op = wait_count==3 ? msg : 0xff;
@@ -196,11 +206,11 @@ int main(void) {
     ticks=299;watchdog_progress();assert(resets==3);
     maintenance_request(REBOOT3);
     if(!setjmp(env)) supervisor_loop();
-    assert(probes==3 && !force && disconnected==1 && suspended_ms==250);
+    assert(probes==3 && !usb_step && !force && disconnected==1 && suspended_ms==250);
     wait_count=suspended_ms=disconnected=0;
     maintenance_request(BOOTLOADER3);
     if(!setjmp(env)) supervisor_loop();
-    assert(probes==6 && force==1 && disconnected==1 && suspended_ms==250);
+    assert(probes==6 && usb_step==3 && force==1 && disconnected==1 && suspended_ms==250);
     return 0;
 }
 """

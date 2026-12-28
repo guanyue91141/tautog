@@ -5,6 +5,8 @@
 #include "esp_task_wdt.h"
 #include "soc/rtc_cntl_reg.h"
 #include "soc/soc.h"
+#include "hal/clk_gate_ll.h"
+#include "device/dcd.h"
 #include "device/usbd_pvt.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
@@ -32,6 +34,18 @@ void tud_printer_tx_complete_cb(uint8_t itf)
 // Run restart outside the control callback, after the host received its ACK.
 static TaskHandle_t supervisor;
 static esp_task_wdt_user_handle_t usb_watch;
+static bool enter_download;
+
+static void usb_shutdown(void)
+{
+    if (!enter_download) return;
+    // An S2 CPU restart leaves DWC2 in TinyUSB's soft-disconnect state.
+    // Hand the ROM a reset controller with its bus clock running.
+    dcd_int_disable(0);
+    periph_ll_reset(PERIPH_USB_MODULE);
+    periph_ll_enable_clk_clear_rst(PERIPH_USB_MODULE);
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+}
 
 void maintenance_request(uint8_t op)
 {
@@ -80,6 +94,8 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_flash_init());
     fault_init();
     supervisor = xTaskGetCurrentTaskHandle();
+    // Shutdown handlers run in reverse order. Let Wi-Fi stop first.
+    ESP_ERROR_CHECK(esp_register_shutdown_handler(usb_shutdown));
     usb_start();
     radio_start();
     // Keep the idle-task check and allow for bounded TCP connect/handshake time.
@@ -98,8 +114,7 @@ void app_main(void)
             vTaskDelay(pdMS_TO_TICKS(50));
             tud_disconnect();
             vTaskDelay(pdMS_TO_TICKS(200));
-            if (op == BOOTLOADER3)
-                REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+            enter_download = op == BOOTLOADER3;
             esp_restart();
         }
     }

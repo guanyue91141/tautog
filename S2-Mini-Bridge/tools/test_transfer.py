@@ -90,7 +90,8 @@ static size_t pressure[2];
 #define pdMS_TO_TICKS(ms) (ms)
 typedef uint32_t TickType_t;
 typedef unsigned socklen_t;
-static unsigned failure, probes_seen;
+static unsigned failure, probes_seen, fault_calls;
+static bool idle_link;
 static TickType_t xTaskGetTickCount(void) {return (TickType_t)(ticks - 50);}
 static int getsockopt(int fd,int level,int option,int *value,socklen_t *size){
     assert(fd==1 && level==SOL_SOCKET && option==SO_ERROR && *size==sizeof(int));
@@ -100,7 +101,7 @@ static int getsockopt(int fd,int level,int option,int *value,socklen_t *size){
 }
 void diag_peak(uint32_t n) {assert(n<=8192);}
 void diag_add(unsigned i,uint32_t n){if(i==USB_FULL||i==TCP_WAIT)pressure[i==USB_FULL]+=n;}
-snapshot_t session_snapshot(void){return (snapshot_t){.phase=draining && ticks ? S3_DRAINING : force_reset&&ticks>=5?S3_CLOSING:S3_ACTIVE};}
+snapshot_t session_snapshot(void){return (snapshot_t){.phase=idle_link ? S3_ONLINE : draining && ticks ? S3_DRAINING : force_reset&&ticks>=5?S3_CLOSING:S3_ACTIVE};}
 uint8_t session_end(uint8_t r){if(!reason) reason=r;return reason;}
 bool session_advance(uint8_t a,uint8_t b){(void)a;(void)b;assert(0);return false;}
 static unsigned voluntary;
@@ -113,6 +114,7 @@ void perf_start(void) { assert(!measuring && !drain_only); measuring=true; }
 void perf_sample(bool final) {assert(measuring);if(final) measuring=false;}
 void perf_wait(bool waiting) {(void)waiting;assert(measuring);}
 void fault_finish(uint8_t r, uint32_t tx, uint32_t rx) {
+    ++fault_calls;
     assert(!linked && r==reason && tx<=BRIDGE_BUFFER && rx<=BRIDGE_BUFFER);
 }
 bool schedule_wait(bool usb, bool space) {
@@ -318,10 +320,19 @@ int main(void) {
         else assert(reason==END_TCP_ERROR && ticks<110);
     }
     for(failure=6;failure<=7;failure++) {
-        at=rb=bt=ra=ticks=reason=0;
+        at=rb=bt=ra=ticks=reason=fault_calls=0;
         reset_est();
         assert(!transfer(1, &buffers) && reason==END_TCP_ERROR && !linked);
+        assert(fault_calls==1);
     }
+    // Same socket reset before the transfer starts: DIAG only, no NVS write.
+    idle_link=true;
+    failure=7;
+    at=rb=bt=ra=ticks=reason=fault_calls=0;
+    reset_est();
+    assert(!transfer(1, &buffers) && reason==END_TCP_ERROR && !linked);
+    assert(!fault_calls);
+    idle_link=false;
     // The peer can keep sending while our send window never reopens.
     // RX progress must not prolong TX. Exercise timer wrap and recovery.
     failure=5;
