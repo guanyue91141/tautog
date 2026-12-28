@@ -86,7 +86,7 @@ impl Board {
 }
 
 // Only opening the OS handle is repeatable. A background scan holds it
-// for STATUS + DIAG and, on manual refresh, FAULT. Never replay a control transfer or change targets.
+// for STATUS. Only manual refresh reads DIAG and FAULT. Never replay a control transfer or change targets.
 fn open_for_session<T>(
     mut open: impl FnMut() -> io::Result<T>,
     check: impl Fn() -> io::Result<()>,
@@ -187,7 +187,6 @@ impl Maintenance {
             if board.ap != target.ap || board.busy || target.busy {
                 return Err(io::Error::other("板卡角色变化或正在使用，请刷新"));
             }
-            read_diagnostics(&dev)?;
             return dev.control_exact(op, 0, &mut data);
         }
         Err(error.unwrap_or_else(|| io::Error::other("未找到指定的 USB 板卡")))
@@ -200,8 +199,6 @@ pub struct Scan {
     pub boards: Vec<Board>,
     pub diagnostics: Vec<(String, String)>,
 }
-
-const FIRMWARE: &str = env!("TAUTOG_FIRMWARE");
 
 // Same order as S2-Mini-Bridge/src/bridge.h. STATE and DIAG retain the
 // previous reason across generations, even while the next one is active.
@@ -253,19 +250,6 @@ fn check_state(phase: u8, reason: u8, same_owner: bool) -> io::Result<()> {
             ))
         }
     }
-}
-
-fn read_diagnostics(dev: &dyn Usb) -> io::Result<[u8; 64]> {
-    let mut data = [0; 64];
-    dev.control_exact(0x34, 0, &mut data)?;
-    let end = data[..16].iter().position(|&b| b == 0).unwrap_or(16);
-    if data[..end] != *FIRMWARE.as_bytes() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("固件版本不匹配，请将两块板烧录为 {FIRMWARE}"),
-        ));
-    }
-    Ok(data)
 }
 
 #[cfg(any(feature = "gui", test))]
@@ -335,10 +319,25 @@ fn fault_summary(data: &[u8; 64]) -> io::Result<String> {
 
 #[cfg(any(feature = "gui", test))]
 fn diagnostic_summary(dev: &dyn Usb) -> io::Result<String> {
-    let data = read_diagnostics(dev)?;
+    let mut data = [0; 64];
+    dev.control_exact(0x34, 0, &mut data)?;
+    // The firmware label is only for display. STATUS selects the USB protocol.
+    let label: String = data[..16]
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .map(|b| {
+            if b.is_ascii_graphic() {
+                char::from(b)
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    let version = if label.is_empty() { "未知" } else { &label };
     let count = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     Ok(format!(
-        "固件 {FIRMWARE} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，USB IN 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，最近结束原因 {}（{}），STA RSSI {}，会话 {}",
+        "固件 {version} · 本次上电累计 建链 {} 次，心跳过期 {} 次，USB 满 {} 次，TCP 等待 {} 次，FIFO 峰值 {} B，USB IN 完成 {}，TCP 发/收 {}/{} B，无线断开 {}，最近结束原因 {}（{}），STA RSSI {}，会话 {}",
         count(16),
         count(20),
         count(24),
@@ -369,8 +368,6 @@ fn scan_devices<D: Usb>(
     let mut found = Vec::new();
     let mut error = None;
     for item in devices {
-        // A successful STATUS alone cannot establish firmware compatibility.
-        // Never promote a failed diagnostic to a ready board on the next poll.
         match item.and_then(|(board, dev)| {
             let summary = if manual {
                 let summary = diagnostic_summary(&dev)?;
@@ -378,7 +375,6 @@ fn scan_devices<D: Usb>(
                 dev.control_exact(0x3a, 0, &mut fault)?;
                 Some(format!("{summary} · {}", fault_summary(&fault)?))
             } else {
-                read_diagnostics(&dev)?;
                 None
             };
             Ok((board, summary))
@@ -555,13 +551,10 @@ impl Link {
                 "等待无线链路就绪或上次会话释放",
             ));
         }
-        check()?;
-        read_diagnostics(dev.as_ref())?;
         let mut token = [0u8; 32];
         token[..16].copy_from_slice(&board.generation);
         rand::rngs::OsRng.fill_bytes(&mut token[16..]);
-        // A probe can block. Before constructing the RAII owner, cancellation
-        // must leave the current generation completely untouched.
+        // A stop during enumeration must leave this generation untouched.
         check()?;
         let lease = Arc::new(Lease {
             dev,
@@ -729,7 +722,6 @@ pub mod tests {
                     data[4..10].copy_from_slice(&[0, 1, 2, 3, 4, 255]);
                     data[10..].fill(7);
                 }
-                0x34 => data[..FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes()),
                 0x31 => {
                     assert!(matches!(owner, 1 | 2));
                     assert_eq!(&data[..16], &[7; 16]);
@@ -795,7 +787,7 @@ pub mod tests {
         }
     }
     #[test]
-    fn cancelling_probe_never_claims_and_cancelled_open_only_releases() {
+    fn stopping_after_status_skips_claim_and_stopping_after_claim_releases() {
         struct Probe(Arc<Mutex<Vec<u8>>>);
         impl Usb for Probe {
             fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
@@ -803,8 +795,6 @@ pub mod tests {
                 if op == 0x30 {
                     data[..4].copy_from_slice(&[3, 1, 1, 0]);
                     data[4..].fill(7);
-                } else if op == 0x34 {
-                    data[..FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes());
                 }
                 Ok(data.len())
             }
@@ -815,11 +805,7 @@ pub mod tests {
                 unreachable!()
             }
         }
-        for (stop, expected) in [
-            (0x30, vec![0x30]),
-            (0x34, vec![0x30, 0x34]),
-            (0x31, vec![0x30, 0x34, 0x31, 0x33]),
-        ] {
+        for (stop, expected) in [(0x30, vec![0x30]), (0x31, vec![0x30, 0x31, 0x33])] {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let dev = Probe(calls.clone());
             let board = Board::status(&dev).unwrap();
@@ -1149,9 +1135,6 @@ pub mod tests {
         impl Usb for Probe {
             fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
                 self.1.lock().unwrap().push(op);
-                if op == 0x34 {
-                    data[..FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes());
-                }
                 Ok(data.len() - usize::from(op == self.0))
             }
             fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
@@ -1394,55 +1377,85 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn diagnostics_decode_little_endian_and_reject_bad_versions() {
-        struct Diagnostic([u8; 64]);
-        impl Usb for Diagnostic {
-            fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
-                assert_eq!(op, 0x34, "must reject before claiming a session");
-                data.copy_from_slice(&self.0);
-                Ok(data.len())
-            }
-            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
-                unreachable!()
-            }
-            fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
-                unreachable!()
-            }
-        }
-        let mut data = [0; 64];
-        assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let version = b"0.3.9"; // DIAG from the shipping S2 pair, independent of Cargo.
-        data[..version.len()].copy_from_slice(version);
-        data[16..20].copy_from_slice(&257u32.to_le_bytes());
-        data[20] = 3;
-        data[24] = 9;
-        data[28] = 4;
-        assert!(
-            diagnostic_summary(&Diagnostic(data))
-                .unwrap()
-                .contains("建链 257 次，心跳过期 3 次，USB 满 9 次，TCP 等待 4 次")
-        );
-        data[0] = if data[0] == b'9' { b'8' } else { b'9' };
-        assert!(diagnostic_summary(&Diagnostic(data)).is_err());
-        let board = Board {
-            serial: "001122334455".into(),
-            ap: true,
-            up: true,
-            busy: false,
-            generation: [7; 16],
-        };
-        #[cfg(feature = "gui")]
-        for manual in [true, false] {
-            let scan = scan_devices(
-                std::iter::once(Ok((board.clone(), Diagnostic(data)))),
-                manual,
-            );
-            assert!(matches!(scan, Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        }
-        let result = Link::claim(Box::new(Diagnostic(data)), board, 3, false, || Ok(()));
-        assert!(matches!(result, Err(e) if e.kind()==io::ErrorKind::InvalidData));
+    struct StatusProbe {
+        status: [u8; 4],
+        diag: Option<[u8; 64]>,
     }
+
+    impl Usb for StatusProbe {
+        fn control(&self, op: u8, _: u16, data: &mut [u8]) -> io::Result<usize> {
+            match op {
+                0x30 => data[..4].copy_from_slice(&self.status),
+                0x34 => data.copy_from_slice(self.diag.as_ref().expect("unexpected DIAG")),
+                0x3a => data[..4].copy_from_slice(b"UF03"),
+                _ => panic!("unexpected request {op:#x}"),
+            }
+            Ok(data.len())
+        }
+        fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn write(&self, _: &[u8], _: u32) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn status_still_requires_v3_and_valid_flags() {
+        for status in [[4, 1, 1, 0], [3, 2, 1, 0], [3, 1, 2, 0], [3, 1, 0, 1]] {
+            let dev = StatusProbe { status, diag: None };
+            assert_eq!(
+                Board::status(&dev).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn firmware_label_is_display_only_and_counters_are_little_endian() {
+        for (version, label) in [
+            (&b"12.34.56-rc1"[..], "12.34.56-rc1"),
+            (b"dev\0ignored", "dev"),
+            (b"0123456789abcdef", "0123456789abcdef"),
+            (b"", "未知"),
+            (b"x\n\xff", "x??"),
+        ] {
+            let mut data = [0; 64];
+            data[..version.len()].copy_from_slice(version);
+            data[16..20].copy_from_slice(&257u32.to_le_bytes());
+            data[20] = 3;
+            data[24] = 9;
+            data[28] = 4;
+            let dev = StatusProbe {
+                status: [3, 1, 1, 0],
+                diag: Some(data),
+            };
+            let summary = diagnostic_summary(&dev).unwrap();
+            assert!(summary.starts_with(&format!("固件 {label} · ")));
+            assert!(summary.contains("建链 257 次，心跳过期 3 次，USB 满 9 次，TCP 等待 4 次"));
+            #[cfg(feature = "gui")]
+            {
+                let board = Board::status(&dev).unwrap();
+                let scan = scan_devices(std::iter::once(Ok((board.clone(), dev))), true).unwrap();
+                assert_eq!(scan.boards, [board]);
+                assert!(scan.diagnostics[0].1.contains(&summary));
+            }
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn background_scan_only_requires_status() {
+        let dev = StatusProbe {
+            status: [3, 1, 1, 0],
+            diag: None,
+        };
+        let board = Board::status(&dev).unwrap();
+        let scan = scan_devices(std::iter::once(Ok((board.clone(), dev))), false).unwrap();
+        assert_eq!(scan.boards, [board]);
+        assert!(scan.diagnostics.is_empty());
+    }
+
     #[cfg(feature = "gui")]
     pub fn test_board() -> Board {
         Board {

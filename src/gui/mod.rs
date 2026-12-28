@@ -1687,7 +1687,7 @@ impl App {
                         ui.end_row();
                     });
                 ui.add_space(8.);
-                label(ui, if s.wireless { "两端使用同一套固件。AP 和 Station 均可作为终端服务端。" } else { "两端通道须一致，固定码为六位数字，断开后自动续听。代理支持远端 DNS 并优先保障终端响应。" });
+                label(ui, if s.wireless { "两块板需成对烧录。AP 和 Station 均可作为终端服务端。" } else { "两端通道须一致，固定码为六位数字，断开后自动续听。代理支持远端 DNS 并优先保障终端响应。" });
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
                     if button(ui, "恢复默认", 110., false) {

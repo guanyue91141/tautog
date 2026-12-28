@@ -20,7 +20,6 @@ import uuid
 if os.name == "posix":
     import fcntl
 
-FIRMWARE = b"0.3.9"
 GUID = uuid.UUID("612216be-ad68-4a84-9a12-7ba0846bc367")
 P, U, B = c.c_void_p, c.c_uint32, c.c_uint8
 HEADER = struct.Struct("<4sI32s")
@@ -211,7 +210,6 @@ class Device:
     def claim(self, generation, initiator=True):
         if len(generation) != 16:
             raise ValueError("Expected V3 generation")
-        read_diagnostics(self)
         self._keep_error = None
         self._pending = bytearray()
         self._owner = generation + secrets.token_bytes(16)
@@ -457,16 +455,16 @@ def read_diagnostics(dev):
     data = dev.request(0xc1, 0x34, length=64)
     if len(data) != 64:
         raise ValueError("Incomplete diagnostics")
-    if data[:16].partition(b"\0")[0] != FIRMWARE:
-        raise ValueError("Expected firmware " + FIRMWARE.decode("ascii"))
     return data
 
 
 def diagnostics(dev):
     data = read_diagnostics(dev)
+    label = data[:16].partition(b"\0")[0]
+    version = "".join(chr(b) if 33 <= b <= 126 else "?" for b in label) or "unknown"
     links, expired, full, wait = struct.unpack("<4I", data[16:32])
     return ("firmware=%s links=%d expired=%d usb_full=%d tcp_wait=%d" %
-            (FIRMWARE.decode("ascii"), links, expired, full, wait) +
+            (version, links, expired, full, wait) +
             " peak=%d in_done=%d tx=%d rx=%d wifi_lost=%d reason=%d rssi=%d sessions=%d" %
             struct.unpack("<6IiI", data[32:]))
 
@@ -519,8 +517,7 @@ def maintain(dev, action, serial):
     status = dev.request(0xc1, 0x30, length=26)
     if (len(status) != 26 or status[0] != 3 or status[1] > 1 or
             status[2] > 1 or status[3] or serial.upper() != status[4:10].hex().upper()):
-        raise ValueError("Check board serial, firmware and idle state")
-    read_diagnostics(dev)
+        raise ValueError("Check board serial, USB protocol and idle state")
     dev.request(0x41, op, length=8, payload=status[4:10] + suffix)
 
 
@@ -558,9 +555,9 @@ def main():
         status = dev.request(0xc1, 0x30, length=26)
         if len(status) != 26:
             raise OSError("Invalid wireless bridge status length")
-        version, role, link, busy = status[:4]
-        if version != 3:
-            raise ValueError("Unsupported firmware")
+        protocol, role, link, busy = status[:4]
+        if protocol != 3:
+            raise ValueError("Unsupported USB protocol")
         if role > 1 or not busy <= link <= 1:
             raise ValueError("Invalid wireless bridge status")
         if args.cmd in ("status", "diag", "perf", "fault"):
@@ -569,10 +566,8 @@ def main():
             if args.cmd == "diag":
                 print(diagnostics(dev))
             elif args.cmd == "fault":
-                read_diagnostics(dev)
                 print(fault(dev))
             elif args.cmd == "perf":
-                read_diagnostics(dev)
                 print(performance(dev))
         elif busy:
             raise OSError("Wireless bridge is busy. Wait for the current session to finish and retry.")

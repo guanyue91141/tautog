@@ -18,6 +18,7 @@ IMAGES = (("0x1000", "bootloader"), ("0x8000", "partitions"), ("0x10000", "firmw
 
 def check_package(root):
     manifest = {}
+    versions = set()
     for row in (root / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines():
         digest, name = row.split("  ", 1)
         if name in manifest or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -29,10 +30,16 @@ def check_package(root):
             data = (root / name).read_bytes()
             if not data or sha256(data).hexdigest() != manifest.get(name):
                 raise ValueError(f"Image checksum failed: {name}")
-            if stem == "firmware" and data[48:80].rstrip(b"\0") != bridge.FIRMWARE:
-                raise ValueError(f"Unexpected version: {name}")
+            if stem == "firmware":
+                version = data[48:80].rstrip(b"\0")
+                if not re.fullmatch(rb"[!-~]{1,15}", version):
+                    raise ValueError(f"Invalid image version: {name}")
+                versions.add(version)
     if manifest["ap/firmware.bin"] == manifest["station/firmware.bin"]:
         raise ValueError("Identical AP and Station applications")
+    if len(versions) != 1:
+        raise ValueError("AP and Station image versions differ")
+    return versions.pop()
 
 
 def inventory(stack, targets):
@@ -48,7 +55,6 @@ def inventory(stack, targets):
         role = "ap" if state[1] else "station"
         if role in boards or state[4:10].hex().upper() != targets[role]:
             raise OSError("Unexpected board identity or role")
-        bridge.read_diagnostics(dev)
         boards[role] = dev, state
     return boards
 
@@ -116,7 +122,7 @@ def flash(targets, root, esptool):
             start_application(devices[serial])
 
 
-def verify(targets):
+def verify(targets, expected_version):
     deadline = time.monotonic() + 35
     last = "Waiting for WinUSB / usbfs"
     while time.monotonic() < deadline:
@@ -126,7 +132,11 @@ def verify(targets):
                 boards = inventory(stack, targets)
                 a, b = [item[1] for item in boards.values()]
                 if a[2] and b[2] and a[10:] == b[10:]:
-                    print("Verified both boards", bridge.FIRMWARE.decode(), "linked and idle")
+                    for role, (dev, _) in boards.items():
+                        version = bridge.read_diagnostics(dev)[:16].partition(b"\0")[0]
+                        if version != expected_version:
+                            raise ValueError(f"{role} did not boot the packaged firmware")
+                    print("Verified both boards", expected_version.decode("ascii"), "linked and idle")
                     return
                 last = "Waiting for wireless TCP"
         except (ValueError, OSError) as exc:
@@ -149,13 +159,13 @@ def main():
         parser.error("Specify two distinct board serial numbers")
     if esptool.__version__ != "4.11.0":
         parser.error("Install esptool==4.11.0")
-    check_package(ROOT)
+    expected_version = check_package(ROOT)
     if not args.in_rom:
         if ports():
             parser.error("Remove unrelated download devices before switching the pair")
         enter_download(targets)
     flash(targets, ROOT, esptool)
-    verify(targets)
+    verify(targets, expected_version)
 
 
 if __name__ == "__main__":

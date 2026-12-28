@@ -5,7 +5,7 @@ import os
 import re
 import struct
 import zipfile
-from bridge import FIRMWARE, GUID
+from bridge import GUID
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -39,7 +39,7 @@ def validate_role(role, app, elf):
         raise ValueError(f"{role}: wrong or unknown board role")
 
 
-def validate(role, secrets):
+def validate(role, secrets, version):
     directory = ROOT / ".pio" / "build" / role
     config = (directory / "config" / "sdkconfig.h").read_text().splitlines()
     for key, value in {
@@ -81,7 +81,7 @@ def validate(role, secrets):
     app = parts["firmware"]
     validate_role(role, app, (directory / "firmware.elf").read_bytes())
     assert len(app) < 0x300000
-    assert app[48:80].rstrip(b"\0") == FIRMWARE
+    assert app[48:80].rstrip(b"\0") == version
     assert all(s in app for s in secrets)
     validate_usb(app)
     assert bytes.fromhex(
@@ -106,7 +106,12 @@ def main():
         raise ValueError("TAUTOG_PAIR_HEADER must be an absolute path")
     secrets = re.findall(rb'"([^"]+)"', cfg.read_bytes())
     assert len(secrets) == 2 and len(secrets[1]) == 32
-    builds = {role: validate(role, secrets) for role in ROLES}
+    cmake = (ROOT / "CMakeLists.txt").read_bytes()
+    match = re.search(rb"(?m)^\s*set\(PROJECT_VER\s+([\w.+-]{1,15})\)\s*$", cmake)
+    if not match:
+        raise ValueError("Invalid S2 PROJECT_VER")
+    version = match.group(1)
+    builds = {role: validate(role, secrets, version) for role in ROLES}
     assert builds["ap"]["firmware"] != builds["station"]["firmware"]
     DIST.mkdir(exist_ok=True)
     files = {}
@@ -118,7 +123,7 @@ def main():
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()
-    path = DIST / f"S2-Mini-Bridge-pair-{FIRMWARE.decode('ascii')}.zip"
+    path = DIST / f"S2-Mini-Bridge-pair-{version.decode('ascii')}.zip"
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)

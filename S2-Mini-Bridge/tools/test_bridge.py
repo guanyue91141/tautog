@@ -21,12 +21,19 @@ class Protocol(unittest.TestCase):
                 (root / role).mkdir()
                 for _, name in flash_pair.IMAGES:
                     path = f"{role}/{name}.bin"
-                    data = bytes(48) + bridge.FIRMWARE.ljust(32, b"\0") + role.encode()
+                    data = bytes(48) + b"7.0.1".ljust(32, b"\0") + role.encode()
                     (root / path).write_bytes(data)
                     lines.append(hashlib.sha256(data).hexdigest() + "  " + path)
             (root / "SHA256SUMS.txt").write_text("\n".join(lines), encoding="ascii")
-            flash_pair.check_package(root)
-            (root / "station/firmware.bin").write_bytes(b"damaged")
+            self.assertEqual(flash_pair.check_package(root), b"7.0.1")
+            image = root / "station/firmware.bin"
+            different = image.read_bytes().replace(b"7.0.1", b"8.0.0")
+            image.write_bytes(different)
+            lines[-1] = hashlib.sha256(different).hexdigest() + "  station/firmware.bin"
+            (root / "SHA256SUMS.txt").write_text("\n".join(lines), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "versions differ"):
+                flash_pair.check_package(root)
+            image.write_bytes(b"damaged")
             with self.assertRaisesRegex(ValueError, "checksum"):
                 flash_pair.check_package(root)
 
@@ -200,22 +207,41 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.performance(dev)
 
-    def test_maintenance_requires_serial_idle_and_matching_firmware(self):
-        dev = Mock()
+    def test_maintenance_checks_serial_idle_and_protocol_without_diag(self):
         mac = bytes.fromhex("00112233ABCD")
-        diag = bridge.FIRMWARE.ljust(64, b"\0")
         for cmd, op, suffix in [("reboot", 0x3b, b"RB"), ("bootloader", 0x3c, b"DL")]:
-            dev.request.side_effect = [bytes([3, 0, 0, 0]) + mac + bytes(16), diag, b""]
+            dev = Mock()
+            dev.request.side_effect = [bytes([3, 0, 0, 0]) + mac + bytes(16), b""]
             bridge.maintain(dev, cmd, mac.hex())
+            self.assertEqual(dev.request.call_count, 2)
             dev.request.assert_called_with(0x41, op, length=8, payload=mac + suffix)
-            for head, serial, version in [(bytes([3, 0, 1, 1]), mac.hex(), diag),
-                                          (bytes([3, 0, 0, 0]), "000000000000", diag),
-                                          (bytes([3, 1, 1, 0]), mac.hex(), bytes(64))]:
+            for head, serial in [(bytes([3, 0, 1, 1]), mac.hex()),
+                                 (bytes([3, 0, 0, 0]), "000000000000"),
+                                 (bytes([4, 1, 1, 0]), mac.hex())]:
                 dev.reset_mock()
-                dev.request.side_effect = [head + mac + bytes(16), version]
+                dev.request.side_effect = [head + mac + bytes(16)]
                 with self.assertRaises(ValueError):
                     bridge.maintain(dev, cmd, serial)
-                self.assertTrue(all(args[0] == 0xc1 for args, _ in dev.request.call_args_list))
+                dev.request.assert_called_once_with(0xc1, 0x30, length=26)
+
+    @patch.object(bridge, "paths", return_value=["ap", "station"])
+    @patch.object(bridge, "Device")
+    def test_upgrade_only_compares_to_package_after_flashing(self, device, _paths):
+        targets = {"ap": "112233445566", "station": "665544332211"}
+        boards = {role: Mock() for role in targets}
+        device.side_effect = boards.__getitem__
+        for role, dev in boards.items():
+            status = bytes([3, int(role == "ap"), 1, 0]) + bytes.fromhex(targets[role]) + bytes(16)
+            dev.request.side_effect = [status, status, b"", status, b"7.1.0".ljust(64, b"\0"),
+                                       status, b"8.0.0".ljust(64, b"\0")]
+        flash_pair.enter_download(targets)
+        for dev in boards.values():
+            self.assertEqual([args[1] for args, _ in dev.request.call_args_list], [0x30, 0x30, 0x3c])
+        with patch.object(flash_pair.time, "sleep"):
+            flash_pair.verify(targets, b"7.1.0")
+            with patch.object(flash_pair.time, "monotonic", side_effect=[0, 0, 36]):
+                with self.assertRaisesRegex(TimeoutError, "did not boot"):
+                    flash_pair.verify(targets, b"7.1.0")
 
     def test_reset_record(self):
         dev = Mock()
@@ -277,14 +303,12 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "Invalid session status"):
                 dev.state()
 
-    def test_version_mismatch_never_claims(self):
-        dev = object.__new__(bridge.Device)
-        dev.request = Mock(return_value=struct.pack("<16s12I", b"9.9.9", *([0] * 12)))
-        dev.command = Mock()
-        with self.assertRaisesRegex(ValueError, "Expected firmware"):
-            dev.claim(bytes(16))
-        dev.request.assert_called_once_with(0xc1, 0x34, length=64)
-        dev.command.assert_not_called()
+    def test_firmware_label_is_display_only(self):
+        dev = Mock()
+        for raw, label in [(b"9.9.9", "9.9.9"), (b"dev\0rest", "dev"),
+                           (b"", "unknown"), (b"x\n\xff", "x??")]:
+            dev.request.return_value = raw.ljust(64, b"\0")
+            self.assertTrue(bridge.diagnostics(dev).startswith("firmware=" + label + " "))
 
     def test_initiator_requires_matching_done_even_if_tcp_ended(self):
         dev = object.__new__(bridge.Device)
@@ -421,7 +445,7 @@ class Protocol(unittest.TestCase):
                 dev = object.__new__(bridge.Device)
                 dev.fd = dev.usb = None
                 dev.command = Mock()
-                dev.request = Mock(return_value=bridge.FIRMWARE.ljust(64, b"\0"))
+                dev.request = Mock(side_effect=AssertionError("Unexpected control request"))
                 dev.state = Mock(side_effect=[2, 5])
                 dev.write = Mock()
                 data = bytes(8228) if prefix is None else bytes(prefix) + marker + b"tail"
@@ -455,8 +479,6 @@ class Protocol(unittest.TestCase):
         def fake_request(kind, op, value=0, length=0, payload=None):
             self.assertIsNone(payload)
             seen.append((kind, op, value, length))
-            if op == 0x34:
-                return bridge.FIRMWARE.ljust(64, b"\0")
             if op == 0x37:
                 return gen + dev._owner[16:] + bytes([5 if seen[-2][1]==0x35 else 2, 0])
             return b""
@@ -465,7 +487,8 @@ class Protocol(unittest.TestCase):
         dev.claim(gen)
         dev.write.assert_called_once_with(b"S3TX" + dev._owner)
         dev.release()
-        self.assertEqual(seen[:2], [(0xc1, 0x34, 0, 64), (0x41, 0x31, 3, 32)])
+        self.assertEqual(seen[0], (0x41, 0x31, 3, 32))
+        self.assertNotIn(0x34, [op for _, op, _, _ in seen])
         self.assertEqual(seen[-1], (0x41, 0x33, 0, 32))
         with self.assertRaises(OSError):
             dev.claim(b"\xff" * 16)
