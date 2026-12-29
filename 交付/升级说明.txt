@@ -1,7 +1,8 @@
-无线终端 0.4.8
+无线终端 0.4.9
 
 两台电脑分别退出旧版，启动各自系统的新版。原有设置、配对和会话历史保留，板卡无需重刷。
-Windows x64 运行 tautog-windows-amd64.exe。
+Windows x64 可运行 tautog-windows-amd64-0.4.9-setup.exe 安装，或直接打开便携版 tautog-windows-amd64.exe。
+安装后从桌面或开始菜单打开「无线终端」。默认接收目录为 %LOCALAPPDATA%\Programs\Tautog。便携版以前收到的文件留在原目录。
 Linux 和统信 UOS x86_64 运行 tautog-linux-amd64。若从 ZIP 解压后没有执行权限，请在程序目录执行 chmod +x ./tautog-linux-amd64。
 
 连接后双方都能点「发送文件」，从系统文件选择框中多选，确认后按顺序传输。对端自动接收，优先保存在程序所在目录，目录不可写时改用下载目录。同名文件自动编号。

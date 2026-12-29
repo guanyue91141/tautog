@@ -1,6 +1,6 @@
 [package]
 name = "bt-ssh"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 
 [features]
@@ -8,7 +8,7 @@ default = ["gui"]
 gui = [
     "dep:unicode-width", "dep:vte", "dep:hmac", "dep:sha2",
     "dep:arboard", "dep:image", "dep:directories", "dep:tempfile", "dep:time",
-    "dep:windows-pickers", "dep:windows-core", "windows-sys/Win32_System_DataExchange",
+    "dep:windows-pickers", "dep:windows-core", "dep:tauri-winres", "windows-sys/Win32_System_DataExchange",
     "dep:x11rb", "dep:zbus", "dep:futures-lite", "dep:async-channel", "dep:async-io", "dep:url",
     "dep:eframe", "dep:egui-winit", "dep:vt100", "dep:raw-window-handle", "dep:rustix",
     "windows-sys/Win32_UI_WindowsAndMessaging","windows-sys/Win32_System_RemoteDesktop",
@@ -57,6 +57,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_Usb", "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png"], optional = true }
+tauri-winres = { version = "0.3", optional = true }
 
 [patch.crates-io]
 # Preserve the key-down modifiers for terminal clipboard shortcuts.

@@ -22,7 +22,10 @@ use session::{Msg, SHELLS, Session, SessionStats};
 use std::{
     collections::VecDeque,
     fs, io,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        LazyLock,
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +36,19 @@ const BLUE: Color32 = Color32::from_rgb(42, 94, 224);
 const LINE: Color32 = Color32::from_rgb(218, 226, 238);
 const PALE: Color32 = Color32::from_rgb(237, 243, 255);
 const WHITE: Color32 = Color32::WHITE;
+
+static LOGO: LazyLock<IconData> = LazyLock::new(|| {
+    let rgba = image::load_from_memory(include_bytes!("../../assets/tautog-icon-bridge.png"))
+        .expect("无法解码内置应用图标")
+        .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    IconData {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    }
+});
+
 // Scans can insert, remove or reorder rows between pointer down and up.
 fn device_option(ui: &mut Ui, selected: &mut String, id: &str, text: String) -> Response {
     ui.push_id(id, |ui| ui.selectable_value(selected, id.to_owned(), text))
@@ -185,6 +201,7 @@ enum Refresh {
 }
 
 struct App {
+    logo: Option<TextureHandle>,
     sharing: sharing::Sharing,
     transfer: transfer::Panel,
     cfg: Config,
@@ -245,6 +262,7 @@ impl App {
     fn from_config(cfg: Config) -> Self {
         Self {
             cfg,
+            logo: None,
             sharing: Default::default(),
             transfer: Default::default(),
             info: Default::default(),
@@ -1796,14 +1814,19 @@ impl eframe::App for App {
                     WHITE,
                 );
                 p.hline(all.x_range(), 68., Stroke::new(1_f32, LINE));
-                let icon = pos2(42., 34.);
-                p.rect_filled(Rect::from_center_size(icon, vec2(36., 36.)), 10, BLUE);
-                let draw_icon = if self.cfg.wireless {
-                    wifi_icon
-                } else {
-                    bt_icon
-                };
-                draw_icon(&p, icon, 1., WHITE);
+                let logo = self.logo.get_or_insert_with(|| {
+                    ctx.load_texture(
+                        "tautog-logo",
+                        ColorImage::from(LOGO.clone()),
+                        TextureOptions::LINEAR,
+                    )
+                });
+                p.image(
+                    logo.id(),
+                    Rect::from_center_size(pos2(42., 34.), vec2(40., 40.)),
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    WHITE,
+                );
                 p.text(
                     pos2(72., 34.),
                     Align2::LEFT_CENTER,
@@ -1950,6 +1973,13 @@ impl eframe::App for App {
     }
 }
 
+fn main_viewport() -> ViewportBuilder {
+    ViewportBuilder::default()
+        .with_icon(LOGO.clone())
+        .with_inner_size([1180., 740.])
+        .with_min_inner_size([930., 650.])
+}
+
 pub fn run() -> io::Result<()> {
     // Keep ownership outside App: loading/resetting settings can replace App.
     let Some(mut instance) = instance::Instance::acquire()? else {
@@ -1958,9 +1988,7 @@ pub fn run() -> io::Result<()> {
     let options = eframe::NativeOptions {
         #[cfg(target_os = "linux")]
         vsync: false,
-        viewport: ViewportBuilder::default()
-            .with_inner_size([1180., 740.])
-            .with_min_inner_size([930., 650.]),
+        viewport: main_viewport(),
         ..Default::default()
     };
     eframe::run_native(
@@ -1977,6 +2005,30 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_icon_and_header_share_the_embedded_logo() {
+        let icon = main_viewport().icon.unwrap();
+        assert_eq!((icon.width, icon.height), (128, 128));
+        let image = ColorImage::from(LOGO.clone());
+        assert_eq!(image.size, [128, 128]);
+        assert!(image.pixels.iter().any(|p| *p != image.pixels[0]));
+        // The Windows resource is generated separately at build time.
+        #[cfg(windows)]
+        {
+            let ico = include_bytes!(concat!(env!("OUT_DIR"), "/tautog.ico"));
+            let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+            let entries = &ico[6..6 + 16 * count];
+            let frame = entries
+                .chunks_exact(16)
+                .find(|e| e[..2] == [128, 128])
+                .unwrap();
+            let length = u32::from_le_bytes(frame[8..12].try_into().unwrap()) as usize;
+            let start = u32::from_le_bytes(frame[12..16].try_into().unwrap()) as usize;
+            let resource = image::load_from_memory(&ico[start..start + length]).unwrap();
+            assert_eq!(resource.into_rgba8().as_raw(), &icon.rgba);
+        }
+    }
 
     #[test]
     fn invalid_pin_edits_never_change_the_selected_code() {

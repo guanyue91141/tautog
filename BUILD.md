@@ -19,15 +19,26 @@ Cargo 包名为 `bt-ssh`。Windows 产物为 `target/release/bt-ssh.exe`，Linux
 
 Cargo 从 `vendor/egui-winit` 构建 0.31.1，来源为 crates.io 同版本（上游提交 `1669e52a7ccfc3489c1b0999b9ed48894a0b3887`），保留 [MIT 许可](vendor/egui-winit/LICENSE-MIT)。该副本的 clipboard_events 统一处理剪贴板快捷键，仅为普通 Ctrl+C、Ctrl+X 同时保留原始按下事件。升级时需验证事件顺序、终端控制字节和普通文本框复制、剪切。
 
-### Windows 与 Linux 双端发布
+### Windows 安装包与双端发布
 
-在 Windows 安装 PowerShell 7.3 及以上版本、WSL Ubuntu，并分别为 Windows 和 Ubuntu 安装 Rust。在仓库根目录执行以下命令。
+在 Windows 安装 PowerShell 7.3 及以上版本、Rust 和含简体中文语言文件的 [Inno Setup 6](https://jrsoftware.org/isinfo.php)。脚本查找 PATH 或默认安装目录下的 `ISCC.exe`。MinGW 需要能在 PATH 找到 `windres.exe`，MSVC 需要 Windows SDK。双端发布还要在 WSL Ubuntu 安装 Rust。
+
+首轮在本机安装时，在仓库根目录运行以下命令。
 
 ```powershell
-./build.ps1
+./build.ps1 -Install
 ```
 
-脚本生成 `交付/tautog-windows-amd64.exe` 和 `交付/tautog-linux-amd64`，并打印 SHA-256。只需构建 Linux amd64 时，在原生 x86_64 Linux 或 WSL 中执行 `bash build-linux.sh`。
+| 命令 | 行为 |
+| --- | --- |
+| `./build.ps1` | 编译双端，生成 Windows 安装包。当前用户已安装时自动更新 |
+| `./build.ps1 -WindowsOnly -Install` | 只编译、打包并安装 Windows 版，无需 WSL |
+| `./build.ps1 -Install:$false` | 构建双端并打包，跳过桌面安装 |
+| `bash build-linux.sh` | 在原生 x86_64 Linux 或 WSL 中单独构建 Linux 版 |
+
+`交付/` 中的产物包括 `tautog-windows-amd64.exe`、`tautog-windows-amd64-<版本>-setup.exe` 和 `tautog-linux-amd64`。脚本读取 Cargo 返回的程序和图标路径。Windows 程序文件属性和安装包采用 `Cargo.toml` 的版本。程序窗口、安装向导与多尺寸 Windows 图标共用 [PNG 原图](assets/tautog-icon-bridge.png)。
+
+安装前先正常退出无线终端。安装器使用 [AppMutex](https://jrsoftware.org/inno-setup/documentation/topic_setup_appmutex.htm) 检测正在运行的窗口，检测到时保留会话并取消静默安装。安装后脚本核对卸载记录、程序 SHA-256 和终端接口。安装日志保存在 `%LOCALAPPDATA%\tautog-build\windows-install.log`。
 
 如果本机已经安装 [MCP 适配器](agent/README.md)，`build.ps1` 会同步客户端和适配脚本，保留原注册配置。请先断开 MCP 终端，构建完成后重新加载 MCP 服务。首次安装使用 `./agent/install.ps1`。
 
