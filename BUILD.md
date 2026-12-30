@@ -1,6 +1,6 @@
 # 从源码构建 Tautog
 
-桌面程序和无线桥固件分别构建。Cargo 构建桌面程序时无需固件源码或固件版本号。使用蓝牙只需要桌面程序。首次构建需联网下载依赖，可以在另一台开发机上完成，再把程序复制到现场电脑。
+桌面程序和无线桥固件分别构建。Cargo 构建桌面程序时无需固件源码或固件版本号。使用蓝牙只需要桌面程序。公网模式配套桌面 0.5.1、板卡固件 0.4.1 和中继 0.1.1。请保留 `relay/` 源码目录，桌面测试会直接启动中继库。首次构建需联网下载依赖，可以在另一台开发机上完成，再把程序复制到现场电脑。
 
 ## 桌面程序
 
@@ -49,10 +49,15 @@ Linux 发布脚本需要 Bash、curl、sha256sum、dpkg-deb 和系统链接器�
 ```sh
 cargo fmt --check
 cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --release --locked
 cargo test --release --locked --no-default-features
+cargo clippy --locked --release --all-targets --no-default-features -- -D warnings
+cargo fmt --manifest-path relay/Cargo.toml --check
+cargo test --manifest-path relay/Cargo.toml --release --locked
+cargo clippy --manifest-path relay/Cargo.toml --release --locked --all-targets -- -D warnings
 ```
 
-完整测试会使用本机伪终端、管道和回环连接。无界面测试可以检查通信层。真机测试另见[测试矩阵](交付/真机测试方案.md)。
+完整测试会使用本机伪终端、管道和回环连接。公网测试在本机随机端口检查 TLS ClientHello、真实中继的主机发现与绑定、并发读写、取消、板卡断网和界面清理。WSS 客户端使用 rustls 的 ring 提供程序和系统根证书。中继独立使用 `relay/Cargo.lock`，构建与反向代理设置见[中继说明](relay/README.md)。用 `python3 relay/test_wss.py` 单独运行临时 CA 和 TLS 代理下的完整 WSS 回环。加 `--no-default-features` 可测试无界面客户端。真机测试另见[测试矩阵](交付/真机测试方案.md)。
 
 以下命令单独运行每个方向 100 MiB 的代理回环测试。
 
@@ -74,8 +79,21 @@ Linux 剪贴板测试会写入测试文字和图片。安装 Xvfb 与 xauth 后�
 xvfb-run -a sh -c 'unset WAYLAND_DISPLAY && TAUTOG_ISOLATED_X11="$DISPLAY" cargo test --release --locked isolated_x11_text_png_pause_and_no_echo -- --ignored --test-threads=1'
 ```
 
+### 公网命令行
+
+先按[使用说明](交付/使用说明.md#公网模式)准备当前用户的 `public.json`。以下示例使用 Linux 可执行文件，Windows 对应程序为 `tautog-windows-amd64.exe`。序列号替换为目标板的 12 位十六进制编号。配网命令从环境读取 `TAUTOG_WIFI_SSID` 和 `TAUTOG_WIFI_PSK`。开放网络将后者设置为空串，执行后清除这两个环境变量。
+
+```sh
+./tautog-linux-amd64 --public-join 001122334455
+./tautog-linux-amd64 --public-serve 001122334455 8 15 0 18
+./tautog-linux-amd64 --public-client lab-01 8 15 18
+./tautog-linux-amd64 --public-stop 001122334455
+```
+
+服务端和客户端分别运行在两台电脑上。服务端位置参数依次为序列号、发送分块 KiB（1 至 8）、写入超时秒数（3 至 120）、Shell 索引（0 至 2，按界面顺序）、连接等待秒数（5 至 90）。客户端用主机名替代序列号，省略 Shell 索引。服务端可追加 `--allow-proxy`，客户端可追加 `--socks 1080`。独立配网及服务进程核对板卡当前状态后记录序列号，返回时恢复该板。参数校验失败、打开失败或布局不符时跳过恢复。异常中断后可用 `--public-stop` 单独恢复。桌面服务跨自动重试持有板卡，最终停止时恢复。
+
 ## S2 Mini 固件
 
 安装 PlatformIO Core、Python 3 和主机端 GCC。Windows 建议使用纯英文短路径。进入 [S2-Mini-Bridge](S2-Mini-Bridge/README.md)，已有配对文件时将 TAUTOG_PAIR_HEADER 设为其绝对路径。首次部署按说明生成私有配对文件。执行 `pio run` 同时构建 AP 与 Station，在同一会话中打包。
 
-工程将依赖版本固定在 [platformio.ini](S2-Mini-Bridge/platformio.ini) 与 [dependencies.lock](S2-Mini-Bridge/dependencies.lock)。七个测试脚本和成对打包步骤见[固件构建说明](S2-Mini-Bridge/README.md#从源码用-platformio-构建)。新生成的固件包包含你的配对密码，请保留在本地。
+工程将依赖版本固定在 [platformio.ini](S2-Mini-Bridge/platformio.ini) 与 [dependencies.lock](S2-Mini-Bridge/dependencies.lock)。八个测试脚本和成对打包步骤见[固件构建说明](S2-Mini-Bridge/README.md#从源码用-platformio-构建)。新生成的固件包包含你的配对密码，请保留在本地。

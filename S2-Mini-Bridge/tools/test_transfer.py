@@ -92,6 +92,7 @@ typedef uint32_t TickType_t;
 typedef unsigned socklen_t;
 static unsigned failure, probes_seen, fault_calls;
 static bool idle_link;
+bool public_holding(void){ return idle_link && ticks >= 8; }
 static TickType_t xTaskGetTickCount(void) {return (TickType_t)(ticks - 50);}
 static int getsockopt(int fd,int level,int option,int *value,socklen_t *size){
     assert(fd==1 && level==SOL_SOCKET && option==SO_ERROR && *size==sizeof(int));
@@ -174,6 +175,7 @@ static int recv(int fd, void *p, size_t n, int flags) {
         return (int)n;
     }
     if (failure==7) { errno=ECONNRESET; return -1; }
+    if (idle_link) { errno=EAGAIN; return -1; }
     if (fin_at) {
         if (bt==fin_at) return 0;
         n=min_sz(n,fin_at-bt);
@@ -332,6 +334,12 @@ int main(void) {
     reset_est();
     assert(!transfer(1, &buffers) && reason==END_TCP_ERROR && !linked);
     assert(!fault_calls);
+    // A healthy idle connection must hand control to a public request.
+    failure=0;
+    at=rb=bt=ra=ticks=reason=fault_calls=0;
+    reset_est();
+    assert(!transfer(1, &buffers) && !linked && ticks==8);
+    assert(reason==END_TCP && !at && !bt && !ra && !rb);
     idle_link=false;
     // The peer can keep sending while our send window never reopens.
     // RX progress must not prolong TX. Exercise timer wrap and recovery.

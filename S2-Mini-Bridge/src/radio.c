@@ -14,7 +14,6 @@
 #endif
 static esp_netif_t *network;
 static bool external_mode;
-static bool saved_pair_ok;
 static wifi_config_t saved_pair;
 #if BRIDGE_AP
 static esp_netif_t *extra_sta;
@@ -200,32 +199,32 @@ bool radio_enter_external(void)
 {
     if (external_mode) return true;
     wifi_interface_t iface = BRIDGE_AP ? WIFI_IF_AP : WIFI_IF_STA;
-    saved_pair_ok = esp_wifi_get_config(iface, &saved_pair) == ESP_OK;
+    if (esp_wifi_get_config(iface, &saved_pair) != ESP_OK) return false;
     network_suspend();
 #if BRIDGE_AP
     if (!extra_sta) extra_sta = esp_netif_create_default_wifi_sta();
     if (!extra_sta) return false;
 #endif
+    if (esp_wifi_stop() != ESP_OK) return false;
     external_mode = true;
-    esp_wifi_stop();
     if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
-        external_mode = false;
+        radio_restore_pair();
         return false;
     }
     esp_wifi_set_ps(WIFI_PS_NONE);
     return true;
 }
 
-void radio_restore_pair(void)
+bool radio_restore_pair(void)
 {
-    if (!external_mode) return;
+    if (!external_mode) return true;
     esp_wifi_stop();
 #if BRIDGE_AP
-    if (esp_wifi_set_mode(WIFI_MODE_AP) != ESP_OK) return;
-    if (saved_pair_ok) esp_wifi_set_config(WIFI_IF_AP, &saved_pair);
+    if (esp_wifi_set_mode(WIFI_MODE_AP) != ESP_OK ||
+        esp_wifi_set_config(WIFI_IF_AP, &saved_pair) != ESP_OK) return false;
 #else
-    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) return;
-    if (saved_pair_ok) esp_wifi_set_config(WIFI_IF_STA, &saved_pair);
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
+        esp_wifi_set_config(WIFI_IF_STA, &saved_pair) != ESP_OK) return false;
     portENTER_CRITICAL(&wifi_guard);
     sta_associated = false;
     sta_connecting = false;
@@ -233,9 +232,10 @@ void radio_restore_pair(void)
     backoff_s = 1;
     portEXIT_CRITICAL(&wifi_guard);
 #endif
+    if (esp_wifi_start() != ESP_OK) return false;
     external_mode = false;
-    if (esp_wifi_start() != ESP_OK) return;
 #if !BRIDGE_AP
     esp_wifi_set_ps(WIFI_PS_NONE);
 #endif
+    return true;
 }

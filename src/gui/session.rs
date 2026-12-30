@@ -315,7 +315,15 @@ impl Session {
         } else {
             pin.as_bytes().to_vec()
         };
-        Self::launch(id, cfg.server, medium, &target, command, &pin_bytes, ctx, screen)
+        Self::launch(
+            id,
+            cfg.server,
+            (medium, &target),
+            command,
+            &pin_bytes,
+            ctx,
+            screen,
+        )
     }
 
     pub fn start_public(
@@ -352,14 +360,13 @@ impl Session {
                 remote.to_owned(),
             )
         };
-        Self::launch(id, cfg.server, "公网", &target, command, b"", ctx, screen)
+        Self::launch(id, cfg.server, ("公网", &target), command, b"", ctx, screen)
     }
 
     fn launch(
         id: u64,
         server: bool,
-        medium: &str,
-        target: &str,
+        (medium, target): (&str, &str),
         mut command: Command,
         pin: &[u8],
         ctx: &egui::Context,
@@ -377,7 +384,10 @@ impl Session {
         // Only the client routes terminal bytes to Console::display. The
         // server journal receives system diagnostics only.
         let role = if server { "服务端" } else { "客户端" };
-        tx.1.lock().unwrap().journal().start(&format!("{role} {medium}"), target);
+        tx.1.lock()
+            .unwrap()
+            .journal()
+            .start(&format!("{role} {medium}"), target);
         let keys = tx.clone();
         thread::spawn(move || keys.forward(input));
         let mut out = child.stdout.take().unwrap();

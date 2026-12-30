@@ -8,7 +8,8 @@ def body(name, start):
     s = (src / name).read_text(encoding="utf8")
     return s[s.index(start):]
 requests = body("bridge.h", "enum { STATUS3")
-handlers = (body("diagnostics.c", "static portMUX_TYPE") +
+handlers = (body("public.c", "bool public_out(").split("static void status_ssid")[0] +
+            body("diagnostics.c", "static portMUX_TYPE") +
             body("session.c", "static portMUX_TYPE") +
             body("usb.c", "const uint8_t *tud_printer_get_device_id_cb").split("void usb_start")[0] +
             body("bridge.c", "static bool retryable").split("static bool healthy")[0])
@@ -23,7 +24,7 @@ void schedule_wake(void){}
 void fault_control(uint8_t op, bool ack){(void)op; (void)ack;}
 void fault_read(uint8_t *data){memcpy(data,"UF03",4);}
 void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
-#define BRIDGE_VERSION "0.3.9"
+#define BRIDGE_VERSION "0.4.1"
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
@@ -35,7 +36,7 @@ void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
 typedef uint32_t TickType_t;
 static TickType_t now;
 static TickType_t xTaskGetTickCount(void) {return now;}
-static uint8_t msos, device_id[4], mac[6]={0,1,2,3,4,255}, reply_copy[64];
+static uint8_t msos, device_id[4], mac[6]={0,1,2,3,4,255}, reply_copy[128];
 typedef struct {
     uint8_t bmRequestType, bRequest;
     uint16_t wValue, wIndex, wLength;
@@ -44,7 +45,7 @@ typedef struct {
 #define mbedtls_platform_zeroize(p,n) memset(p,0,n)
 #define MSG_PEEK 2
 #define MS_CODE 0x20
-static uint8_t input[120],output[36],host[32],peer;
+static uint8_t input[120],output[36],host[128],peer;
 static size_t pos,len,writes,announced;
 static unsigned rx_resets, tx_resets;
 static void tud_printer_read_flush(void){++rx_resets;len=pos=0;}
@@ -73,6 +74,23 @@ static bool tud_control_xfer(int port, const tusb_control_request_t *r, void *p,
     if (fail_xfer) return false;
     assert(n==r->wLength && n<=sizeof(reply_copy));
     if(r->bmRequestType==0x41)memcpy(p,host,n);else memcpy(reply_copy, p, n);
+    return true;
+}
+"""
+public_stubs = r"""
+static bool held;
+bool public_holding(void){ return held; }
+bool public_submit(uint8_t op, const uint8_t *packet, uint16_t size){
+    assert(size == public_out_len(op));
+    if (!packet[0]) return false;
+    held = op != 0x42;
+    return true;
+}
+bool public_fill(uint8_t op, uint16_t index, uint8_t *packet, uint16_t size){
+    assert(public_in(op, size));
+    if (op == 0x40 && index) return false;
+    memset(packet, 0, size);
+    packet[0] = held;
     return true;
 }
 """
@@ -148,6 +166,23 @@ int main(void){
         report_link(NULL,NULL);
         assert(query(STATUS3,0,26) && !reply_copy[2] && !reply_copy[3]);
     }
+    // EP0 dispatch and FIFO ownership. The radio state machine runs in test_public.py.
+    host[0] = 1;
+    assert(query_raw(0x41,0x3d,0,0,1) && held);
+    assert(query(0x40,0,64) && reply_copy[0] && !query(0x40,1,64));
+    assert(query(0x43,3,40) && !query(0x43,0,39));
+    assert(!query_raw(0x41,0x3e,0,0,127) && !query_raw(0x41,0x41,1,0,128));
+    assert(query_raw(0x41,0x3e,0,0,128) && query_raw(0x41,0x3f,0,0,1));
+    state.phase=S3_ONLINE;
+    memcpy(state.token,host,16); host[16]=state.token[16]^1;
+    assert(!cmd(CLAIM3));
+    state.phase=S3_DOWN;
+    len=7; writes=3;
+    host[0]=0;
+    assert(!query_raw(0x41,0x41,0,0,128) && len==7 && writes==3);
+    host[0]=1;
+    assert(query_raw(0x41,0x41,0,0,128) && len==0 && writes==0);
+    assert(query_raw(0x41,0x42,0,0,1) && !held);
     assert(query(FAULT3,0,64) && !memcmp(reply_copy,"UF03",4));
     assert(!query(FAULT3,0,63) && !query(FAULT3,1,64) && !cmd(FAULT3));
     assert(query(PERF3,0,64) && !memcmp(reply_copy,"PF03",4));
@@ -183,6 +218,6 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "session.exe"
     for ap in (0, 1):
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBRIDGE_AP=%d" % ap, "-x", "c", "-", "-o", str(exe)],
-                       input=stubs + requests + handlers + test, text=True, check=True)
+                       input=stubs + requests + public_stubs + handlers + test, text=True, check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
     print("Firmware session control OK: Station and AP")

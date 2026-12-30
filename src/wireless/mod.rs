@@ -702,18 +702,39 @@ impl Write for Link {
 struct PipeInner {
     dev: Box<dyn Usb>,
     control: Mutex<()>,
-    timeout_ms: u32,
-    stopped: std::sync::atomic::AtomicBool,
+    fault: OnceLock<pipeline::Fault>,
 }
 
 pub struct Pipe {
     inner: Arc<PipeInner>,
+    timeout_ms: u32,
     block: Option<ReadBlock>,
     start: usize,
     end: usize,
 }
 
 impl Pipe {
+    fn new(dev: Box<dyn Usb>) -> Self {
+        Self::from_inner(
+            Arc::new(PipeInner {
+                dev,
+                control: Mutex::new(()),
+                fault: OnceLock::new(),
+            }),
+            15_000,
+        )
+    }
+
+    fn from_inner(inner: Arc<PipeInner>, timeout_ms: u32) -> Self {
+        Self {
+            inner,
+            timeout_ms,
+            block: None,
+            start: 0,
+            end: 0,
+        }
+    }
+
     pub fn open(serial: &str, check: impl Fn() -> io::Result<()>) -> io::Result<Self> {
         let target = serial.to_ascii_uppercase();
         if !valid_serial(&target) {
@@ -724,23 +745,17 @@ impl Pipe {
             "未找到选中的无线板卡，请检查 USB 连接",
         );
         check()?;
-        let mut candidates = devices(Some(&target), false, &check)?;
-        loop {
+        for item in devices(Some(&target), false, &check)? {
             check()?;
-            let Some(item) = candidates.next() else { break };
             match item {
                 Ok((board, dev)) if board.serial == target => {
-                    return Ok(Self {
-                        inner: Arc::new(PipeInner {
-                            dev: Box::new(dev),
-                            control: Mutex::new(()),
-                            timeout_ms: 15_000,
-                            stopped: std::sync::atomic::AtomicBool::new(false),
-                        }),
-                        block: None,
-                        start: 0,
-                        end: 0,
-                    });
+                    if board.busy {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "板卡正在使用配对链路",
+                        ));
+                    }
+                    return Ok(Self::new(Box::new(dev)));
                 }
                 Ok(_) => {}
                 #[cfg(target_os = "linux")]
@@ -751,27 +766,57 @@ impl Pipe {
         Err(error)
     }
 
+    pub fn with_timeout(mut self, secs: u8) -> Self {
+        self.timeout_ms = u32::from(secs) * 1000;
+        self
+    }
+
     pub fn duplicate(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            block: None,
-            start: 0,
-            end: 0,
+        Self::from_inner(self.inner.clone(), self.timeout_ms)
+    }
+
+    // EP0 remains usable while a bulk IN request waits indefinitely. Keep no
+    // strong reference between checks so closing the last pipe frees the USB handle.
+    pub fn monitor(&self, check: fn(&Pipe) -> io::Result<()>) -> io::Result<()> {
+        let weak = Arc::downgrade(&self.inner);
+        let timeout = self.timeout_ms;
+        thread::Builder::new()
+            .name("public-status".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(300));
+                    let Some(inner) = weak.upgrade() else { break };
+                    let pipe = Self::from_inner(inner, timeout);
+                    if pipe.stopped().is_err() {
+                        break;
+                    }
+                    if let Err(err) = check(&pipe) {
+                        pipe.interrupt(err);
+                        break;
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    fn interrupt(&self, error: io::Error) {
+        if self
+            .inner
+            .fault
+            .set(pipeline::Fault::capture(&error))
+            .is_ok()
+        {
+            self.inner.dev.abort();
         }
     }
 
     pub fn stop(&self) {
-        self.inner
-            .stopped
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.inner.dev.abort();
+        self.interrupt(io::ErrorKind::ConnectionAborted.into());
     }
 
     pub fn control(&self, request: u8, value: u16, data: &mut [u8]) -> io::Result<()> {
-        if self.inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
         let _guard = self.inner.control.lock().unwrap();
+        self.stopped()?;
         self.inner
             .dev
             .control_exact(request, value, data)
@@ -779,10 +824,9 @@ impl Pipe {
     }
 
     fn stopped(&self) -> io::Result<()> {
-        if self.inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            Err(io::ErrorKind::ConnectionAborted.into())
-        } else {
-            Ok(())
+        match self.inner.fault.get() {
+            Some(fault) => Err(fault.error()),
+            None => Ok(()),
         }
     }
 }
@@ -795,9 +839,14 @@ impl Read for Pipe {
         while self.start == self.end {
             self.stopped()?;
             let block = self.block.get_or_insert_with(|| Box::new([0; READ_SIZE]));
-            let n = self.inner.dev.read_block(block)?;
+            let result = self.inner.dev.read_block(block);
+            self.stopped()?;
+            let n = result?;
             if n > READ_SIZE {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "USB 读取长度异常"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "USB 读取长度异常",
+                ));
             }
             self.start = 0;
             self.end = n;
@@ -813,12 +862,17 @@ impl Read for Pipe {
 impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.stopped()?;
-        let n = self
+        let result = self
             .inner
             .dev
-            .write(&data[..data.len().min(8192)], self.inner.timeout_ms)?;
+            .write(&data[..data.len().min(8192)], self.timeout_ms);
+        self.stopped()?;
+        let n = result?;
         if n == 0 && !data.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "USB 写入返回零字节"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "USB 写入返回零字节",
+            ));
         }
         Ok(n)
     }
@@ -835,6 +889,73 @@ pub mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     };
+
+    #[test]
+    fn public_disconnect_interrupts_blocked_usb_io_with_the_board_error() {
+        struct Waiting {
+            ready: AtomicBool,
+            interrupted: Sender<()>,
+            wait: Mutex<Receiver<()>>,
+        }
+        impl Waiting {
+            fn block(&self) -> io::Result<usize> {
+                self.ready.store(true, Ordering::Release);
+                self.wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("monitor did not abort USB");
+                Err(pipeline::cancelled())
+            }
+        }
+        impl Usb for Waiting {
+            fn control(&self, op: u8, _: u16, out: &mut [u8]) -> io::Result<usize> {
+                assert_eq!((op, out.len()), (0x40, 64));
+                out[45] = 1;
+                out[44] = 1;
+                if self.ready.load(Ordering::Acquire) {
+                    out[0] = 5;
+                    out[40] = 2;
+                } else {
+                    out[0] = 4;
+                    out[42] = 1;
+                }
+                Ok(64)
+            }
+            fn read_block(&self, _: &mut ReadBlock) -> io::Result<usize> {
+                self.block()
+            }
+            fn write(&self, _: &[u8], timeout_ms: u32) -> io::Result<usize> {
+                assert_eq!(timeout_ms, 7000);
+                self.block()
+            }
+            fn abort(&self) {
+                self.interrupted.send(()).unwrap();
+            }
+        }
+        for writing in [false, true] {
+            let (interrupted, wait) = mpsc::channel();
+            let pipe = Pipe::new(Box::new(Waiting {
+                ready: AtomicBool::new(false),
+                interrupted,
+                wait: Mutex::new(wait),
+            }))
+            .with_timeout(7);
+            crate::public::ensure_streaming(&pipe).unwrap();
+            pipe.monitor(crate::public::ensure_streaming).unwrap();
+            let mut io = pipe.duplicate();
+            let err = if writing {
+                io.write(b"data")
+            } else {
+                io.read(&mut [0])
+            }
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(err.to_string(), crate::public::fail_text(2));
+            pipe.stop();
+            assert_eq!(io.flush().unwrap_err().to_string(), err.to_string());
+        }
+    }
 
     struct Mock {
         token: Mutex<[u8; 32]>,

@@ -10,14 +10,14 @@ struct Approval {
     req: Request,
     id: u64,
     target: String,
-    wireless: bool,
+    medium: u8,
     existing: bool,
     approved: bool,
 }
 // A lease ends with one IPC socket. Consent ends with its PTY or revocation.
 struct Grants {
     id: u64,
-    wireless: bool,
+    medium: u8,
     target: String,
     agents: HashSet<AgentId>,
 }
@@ -60,7 +60,7 @@ impl App {
             && self.job.as_ref().is_some_and(|job| job.id == grants.id)
             && self.supervisor.id == grants.id
             && self.supervisor.phase != Phase::Closing
-            && self.cfg.wireless == grants.wireless
+            && self.medium() == grants.medium
             && self.selected_target() == grants.target
     }
     fn revoke_sharing(&mut self) {
@@ -76,9 +76,17 @@ impl App {
         }
         if let Message::Join { pin, .. } = &req.message
             && !pin.is_empty()
-            && (self.job.is_some() || self.cfg.wireless)
+            && (self.job.is_some() || self.medium() != 0)
         {
             req.reject("仅新建蓝牙连接可传配对码，请省略 pin");
+            return;
+        }
+        if matches!(req.message, Message::Join { .. })
+            && self.uses_public_client()
+            && self.job.is_none()
+            && !self.public_client_ready()
+        {
+            req.reject("请先在公网客户端导入私钥、刷新并选择已授权主机");
             return;
         }
         match req.message {
@@ -98,7 +106,7 @@ impl App {
                     req,
                     id: self.supervisor.id,
                     target: self.selected_target().into(),
-                    wireless: self.cfg.wireless,
+                    medium: self.medium(),
                     existing: self.job.is_some(),
                     approved,
                 });
@@ -128,7 +136,7 @@ impl App {
             a.target = self.selected_target().into()
         }
         if self.cfg.server
-            || self.cfg.wireless != a.wireless
+            || self.medium() != a.medium
             || a.id != self.supervisor.id
             || a.target != self.selected_target()
             || self.job.is_some() != a.existing
@@ -139,18 +147,22 @@ impl App {
         }
         if a.approved {
             if !a.existing {
-                if a.wireless && self.usb_scan.is_some() {
+                if a.medium == 1 && self.usb_scan.is_some() {
                     self.sharing.prompt = Some(a);
                     return;
                 }
-                if !self.idle() || a.target.is_empty() || (a.wireless && !self.info.ready) {
+                if !self.idle()
+                    || a.target.is_empty()
+                    || (a.medium == 1 && !self.info.ready)
+                    || (a.medium == 2 && !self.public_client_ready())
+                {
                     a.req.reject("所选设备未就绪");
                     return;
                 }
                 let Message::Join { pin, .. } = &a.req.message else {
                     unreachable!()
                 };
-                self.launch_with_pin(ctx, (!pin.is_empty() && !a.wireless).then_some(pin));
+                self.launch_with_pin(ctx, (!pin.is_empty() && a.medium == 0).then_some(pin));
                 if self.job.is_none() {
                     a.req.reject(&self.status);
                     return;
@@ -173,7 +185,7 @@ impl App {
                     };
                     let grants = self.sharing.grants.get_or_insert_with(|| Grants {
                         id: job.id,
-                        wireless: a.wireless,
+                        medium: a.medium,
                         target: a.target.clone(),
                         agents: HashSet::new(),
                     });
@@ -239,7 +251,7 @@ impl App {
             .anchor(Align2::CENTER_CENTER,Vec2::ZERO).collapsible(false).resizable(false)
             .show(ctx,|ui|{
                 ui.set_max_width(410.);
-                ui.label(format!("{} · {}",if a.wireless{"无线"}else{"蓝牙"},a.target));
+                ui.label(format!("{} · {}",match a.medium {2=>"公网",1=>"S2",_=>"蓝牙"},a.target));
                 ui.label(if a.existing{"加入当前会话"}else{"连接所选设备并共享会话"});
                 ui.label("Agent 可用远端账户执行命令并读取命令期间的输出。双方共用 Bash、工作目录及环境。同一 Agent 在本会话内再次加入时自动同意，断开终端或撤销后失效。");
                 ui.horizontal(|ui|{
@@ -396,6 +408,55 @@ mod tests {
             rx,
         )
     }
+    #[test]
+    fn public_approval_uses_host_and_medium_without_a_board() {
+        let ctx = Context::default();
+        let mut app = App::from_config(Config::default());
+        app.cfg.server = false;
+        app.cfg.wireless = true;
+        app.public_cfg.active = true;
+        app.public_cfg.set_key(&"03".repeat(32)).unwrap();
+        let (missing, response) = join();
+        app.receive(missing, &ctx);
+        assert!(response.recv().unwrap().is_err() && !app.blocked());
+        app.host_name = "lab".into();
+        assert!(app.cfg.board.is_empty() && !app.info.ready && app.public_client_ready());
+        let (req, rx) = join();
+        app.receive(req, &ctx);
+        let prompt = app.sharing.prompt.as_mut().unwrap();
+        assert_eq!(prompt.medium, 2);
+        assert_eq!(prompt.target, "lab");
+        prompt.approved = true;
+        app.host_name = "other".into();
+        app.poll_share(&ctx);
+        assert!(rx.recv().unwrap().is_err());
+        assert!(app.job.is_none());
+
+        let (job, _) = Session::finished_worker(app.supervisor.start(false), false);
+        job.tx
+            .1
+            .lock()
+            .unwrap()
+            .configure(0xabcdabcdabcdabcdabcdabcdabcdabcd);
+        job.tx
+            .1
+            .lock()
+            .unwrap()
+            .feed(b"\x1b]777;abcdabcdabcdabcdabcdabcdabcdabcd;ready;0\x07");
+        app.job = Some(job);
+        app.active = true;
+        let (req, rx) = join();
+        app.receive(req, &ctx);
+        app.sharing.prompt.as_mut().unwrap().approved = true;
+        app.poll_share(&ctx);
+        assert!(rx.recv().unwrap().is_ok());
+        app.cfg.board = "other".into();
+        assert!(app.grants_current(app.sharing.grants.as_ref().unwrap()));
+        app.public_cfg.active = false;
+        app.poll_share(&ctx);
+        assert!(app.sharing.grants.is_none() && app.sharing.live.is_none());
+    }
+
     #[test]
     fn reject_pin_on_already_connected_client() {
         let mut app = App::from_config(Config::default());

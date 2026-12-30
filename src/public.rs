@@ -7,19 +7,23 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
     collections::VecDeque,
-    env, fs, io::{self, Read, Write},
-    net::TcpStream,
+    env, fs,
+    io::{self, Read, Write},
     path::PathBuf,
-    process::Command,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
-use tungstenite::{Message, stream::MaybeTlsStream};
+mod net;
+use net::NetLink;
+#[cfg(feature = "gui")]
+use std::process::Command;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 use zeroize::Zeroize;
 
-use crate::wireless::{self, Pipe};
+#[cfg(feature = "gui")]
+use crate::wireless;
+use crate::{transport::HandshakeError, wireless::Pipe};
 
 pub const DEFAULT_URL: &str = "wss://tautog.guanyue.top/pJZpQdiRsQG4RdDB7iJr";
 pub const BUILTIN_PUB: &str = "6ff07bda59f8a2de7b07ecce05fa148d4a4a8eb18bc5f80c9dd26588850b93df";
@@ -39,9 +43,7 @@ pub struct Settings {
     pub active: bool,
     pub url: String,
     pub name: String,
-    #[serde(default)]
     seed: String,
-    #[serde(default)]
     extra: Vec<String>,
 }
 
@@ -63,6 +65,7 @@ impl Drop for Settings {
     }
 }
 
+#[cfg(feature = "gui")]
 #[derive(Clone, Debug)]
 pub struct Ap {
     pub ssid: String,
@@ -73,13 +76,12 @@ pub struct Ap {
 #[derive(Clone, Debug)]
 pub struct WifiDone {
     pub message: String,
-    pub error: bool,
+    #[cfg(feature = "gui")]
     pub aps: Option<Vec<Ap>>,
 }
 
 pub struct Endpoint {
     inner: Inner,
-    pending: Vec<u8>,
 }
 
 enum Inner {
@@ -87,25 +89,36 @@ enum Inner {
     Net(NetLink),
 }
 
-struct NetLink {
-    shared: Arc<NetShared>,
-}
-
-struct NetShared {
-    sock: Mutex<Option<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>>>,
-    incoming: Mutex<VecDeque<u8>>,
-    stopped: AtomicBool,
-    deadline: Mutex<Option<Instant>>,
-}
-
 pub fn valid_name(name: &str) -> bool {
-    (1..=32).contains(&name.len()) && name.chars().all(|c| !c.is_control())
+    (1..=32).contains(&name.len())
+        && !name.trim().is_empty()
+        && name.chars().all(|c| !c.is_control())
 }
 
 pub fn valid_url(url: &str) -> bool {
     (8..=120).contains(&url.len())
         && url.starts_with("wss://")
+        && !url.contains('#')
         && !url.chars().any(|c| c.is_control() || c == ' ')
+        && url
+            .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+            .is_ok_and(|uri| {
+                let Some(authority) = uri.authority() else {
+                    return false;
+                };
+                let host = authority.host();
+                if host.is_empty() || authority.as_str().contains('@') {
+                    return false;
+                }
+                // The URI parser can accept an authority with an invalid port.
+                // Reject it here instead of silently connecting to port 443.
+                let suffix = &authority.as_str()[host.len()..];
+                suffix.is_empty()
+                    || suffix.strip_prefix(':').is_some_and(|s| {
+                        s.bytes().all(|c| c.is_ascii_digit())
+                            && s.parse::<u16>().is_ok_and(|port| port != 0)
+                    })
+            })
 }
 
 fn config_path() -> io::Result<PathBuf> {
@@ -145,23 +158,48 @@ impl Settings {
         if !cfg.name.is_empty() && !valid_name(&cfg.name) {
             return Err(invalid());
         }
-        if !valid_url(&cfg.url) || (!cfg.seed.is_empty() && decode_key(&cfg.seed).is_err()) {
+        if !valid_url(&cfg.url)
+            || (!cfg.seed.is_empty() && (cfg.seed.len() != 64 || decode_key(&cfg.seed).is_err()))
+        {
             return Err(invalid());
         }
-        if cfg.extra.iter().any(|item| decode_pub(item).is_err()) {
+        if cfg
+            .extra
+            .iter()
+            .any(|item| item.len() != 64 || decode_pub(item).is_err())
+        {
             return Err(invalid());
         }
         Ok(cfg)
     }
 
+    #[cfg(feature = "gui")]
     pub fn save(&self) -> io::Result<()> {
+        self.save_to(&config_path()?, false)
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn reset() -> io::Result<()> {
+        Self::default().save_to(&config_path()?, true)
+    }
+
+    #[cfg(feature = "gui")]
+    fn save_to(&self, path: &std::path::Path, reset: bool) -> io::Result<()> {
+        if !reset {
+            match fs::read(path) {
+                Ok(bytes) => {
+                    Self::decode(&bytes)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
         if !self.name.is_empty() && !valid_name(&self.name) {
             return Err(io::Error::other("公网名称无效"));
         }
         if !valid_url(&self.url) {
             return Err(io::Error::other("公网地址无效"));
         }
-        let path = config_path()?;
         let dir = path.parent().unwrap();
         let mut dirs = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -188,7 +226,7 @@ impl Settings {
             file.write_all(&data)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, &path)
+            fs::rename(&tmp, path)
         })();
         if write_result.is_err() {
             let _ = fs::remove_file(&tmp);
@@ -200,11 +238,13 @@ impl Settings {
         decode_key(&self.seed).is_ok()
     }
 
+    #[cfg(feature = "gui")]
     pub fn public_hex(&self) -> Option<String> {
         let key = decode_key(&self.seed).ok()?;
         Some(hex_encode(&key.verifying_key().to_bytes()))
     }
 
+    #[cfg(any(feature = "gui", test))]
     pub fn set_key(&mut self, hex_seed: &str) -> io::Result<()> {
         let key = decode_key(hex_seed.trim())?;
         self.seed.zeroize();
@@ -212,10 +252,12 @@ impl Settings {
         Ok(())
     }
 
+    #[cfg(feature = "gui")]
     pub fn extras(&self) -> &[String] {
         &self.extra
     }
 
+    #[cfg(feature = "gui")]
     pub fn add_extra(&mut self, hex_pub: &str) -> io::Result<()> {
         let key = decode_pub(hex_pub.trim())?;
         let hex = hex_encode(&key.to_bytes());
@@ -226,19 +268,21 @@ impl Settings {
         Ok(())
     }
 
+    #[cfg(feature = "gui")]
     pub fn remove_extra(&mut self, hex_pub: &str) {
         let hex = hex_pub.trim().to_ascii_lowercase();
         self.extra.retain(|item| item != &hex);
     }
 }
 
+#[cfg(any(feature = "gui", test))]
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn decode_hex(text: &str) -> io::Result<Vec<u8>> {
     let text = text.trim();
-    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "密钥格式无效"));
     }
     (0..text.len())
@@ -262,7 +306,8 @@ fn decode_pub(text: &str) -> io::Result<VerifyingKey> {
         .as_slice()
         .try_into()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "公钥长度无效"))?;
-    VerifyingKey::from_bytes(&raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "公钥无效"))
+    VerifyingKey::from_bytes(&raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "公钥无效"))
 }
 
 fn allowlist(settings: &Settings) -> io::Result<Vec<VerifyingKey>> {
@@ -279,11 +324,23 @@ fn allowlist(settings: &Settings) -> io::Result<Vec<VerifyingKey>> {
 pub fn fail_text(code: u8) -> &'static str {
     match code {
         1 => "Wi-Fi 认证失败",
-        2 => "Wi-Fi 连接超时",
+        2 => "Wi-Fi 连接超时或已断开",
         3 => "公网连接失败",
         4 => "板卡没有已保存的 Wi-Fi",
+        5 => "板卡保存或清除 Wi-Fi 失败",
+        6 => "板卡恢复配对失败",
         _ => "公网连接失败",
     }
+}
+
+fn board_failure(code: u8) -> io::Error {
+    // Retrying the same unsaved network or invalid Wi-Fi credentials prevents
+    // the operator from correcting them while the listener owns the board.
+    let kind = match code {
+        1 | 4..=6 => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::ConnectionAborted,
+    };
+    io::Error::new(kind, fail_text(code))
 }
 
 struct NetStatus {
@@ -293,13 +350,29 @@ struct NetStatus {
     fail: u8,
     streaming: bool,
     saved: bool,
+    #[cfg(feature = "gui")]
+    ap_count: u8,
+    busy: bool,
+    holding: bool,
 }
 
 fn parse_net(data: &[u8]) -> io::Result<NetStatus> {
-    if data.len() < 43 {
+    if data.len() != 64
+        || data[45] != 1
+        || data[0] > 6
+        || data[2] > 1
+        || data[3] > 32
+        || data[40] > 6
+        || data[41] > 16
+        || data[42..=44].iter().any(|v| *v > 1)
+        || (data[0] == 5) != (data[40] != 0)
+        || data[42] != 0 && data[0] != 4
+        || data[0] != 0 && data[44] == 0
+        || data[46..].iter().any(|v| *v != 0)
+    {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "板卡状态无效"));
     }
-    let len = (data[3] as usize).min(32);
+    let len = data[3] as usize;
     Ok(NetStatus {
         state: data[0],
         ssid: String::from_utf8_lossy(&data[4..4 + len]).into_owned(),
@@ -307,11 +380,16 @@ fn parse_net(data: &[u8]) -> io::Result<NetStatus> {
         fail: data[40],
         streaming: data[42] == 1,
         saved: data[2] == 1,
+        #[cfg(feature = "gui")]
+        ap_count: data[41],
+        busy: data[43] != 0,
+        holding: data[44] != 0,
     })
 }
 
+#[cfg(feature = "gui")]
 fn parse_ap(data: &[u8]) -> Option<Ap> {
-    if data.len() < 36 {
+    if data.len() != 40 || !matches!(data[1], 1 | 2) {
         return None;
     }
     let len = data[2] as usize;
@@ -325,8 +403,46 @@ fn parse_ap(data: &[u8]) -> Option<Ap> {
     })
 }
 
-fn pipe(serial: &str) -> io::Result<Pipe> {
-    wireless::Pipe::open(serial, || Ok(()))
+// Share the original serial with the owner of the worker. Invalid settings,
+// cancelled opens and unavailable devices must not trigger a later USB STOP.
+#[derive(Clone, Default)]
+pub struct BoardUse(Arc<OnceLock<String>>);
+
+impl BoardUse {
+    pub fn acquire(&self, serial: &str) {
+        let original = self.0.get_or_init(|| serial.to_owned());
+        debug_assert_eq!(original, serial);
+    }
+
+    pub fn serial(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+
+    pub fn finish_cli(&self, result: io::Result<()>) -> io::Result<()> {
+        let Some(serial) = self.serial() else {
+            return result;
+        };
+        match (result, stop_board(serial)) {
+            (Err(cause), Err(restore)) => Err(io::Error::other(format!(
+                "{cause} · 恢复板卡配对失败 · {restore}"
+            ))),
+            (result, restored) => result.and(restored),
+        }
+    }
+}
+
+fn board(serial: &str, usage: &BoardUse, check: &impl Fn() -> io::Result<()>) -> io::Result<Pipe> {
+    let dev = Pipe::open(serial, check)?;
+    // Check the current layout before changing the radio. A previous process
+    // may have left an unfinished scan or a listening WebSocket behind.
+    let status = read_status(&dev)?;
+    check()?;
+    usage.acquire(serial);
+    if status.busy || matches!(status.state, 1 | 2 | 4) || status.fail == 6 {
+        release(&dev, check)?;
+    }
+    check()?;
+    Ok(dev)
 }
 
 fn read_status(dev: &Pipe) -> io::Result<NetStatus> {
@@ -335,25 +451,51 @@ fn read_status(dev: &Pipe) -> io::Result<NetStatus> {
     parse_net(&data)
 }
 
-pub fn scan_board(serial: &str) -> io::Result<WifiDone> {
-    let dev = pipe(serial)?;
-    dev.control(0x3d, 0, &mut [1])?;
-    let start = Instant::now();
+fn wait_status(
+    dev: &Pipe,
+    wait: Duration,
+    check: &impl Fn() -> io::Result<()>,
+    ready: impl Fn(&NetStatus) -> bool,
+) -> io::Result<NetStatus> {
+    let deadline = Instant::now() + wait;
     loop {
-        thread::sleep(Duration::from_millis(200));
-        let net = read_status(&dev)?;
-        if net.state != 1 || start.elapsed() > Duration::from_secs(8) {
-            break;
+        check()?;
+        let status = read_status(dev)?;
+        if !status.busy {
+            if status.state == 5 {
+                return Err(board_failure(status.fail));
+            }
+            if ready(&status) {
+                return Ok(status);
+            }
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "等待板卡响应超时"));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[cfg(feature = "gui")]
+pub fn scan_board(
+    serial: &str,
+    usage: &BoardUse,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<WifiDone> {
+    let dev = board(serial, usage, check)?;
+    dev.control(0x3d, 0, &mut [1])?;
+    let net = wait_status(&dev, Duration::from_secs(10), check, |net| {
+        matches!(net.state, 3 | 6)
+    })?;
     let mut aps = Vec::new();
-    for index in 0..16u16 {
+    for index in 0..u16::from(net.ap_count) {
+        check()?;
         let mut data = [0; 40];
         dev.control(0x43, index, &mut data)?;
-        match parse_ap(&data) {
-            Some(ap) => aps.push(ap),
-            None => break,
-        }
+        aps.push(
+            parse_ap(&data)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "板卡 Wi-Fi 列表无效"))?,
+        );
     }
     let message = if aps.is_empty() {
         "没有扫描到 Wi-Fi".into()
@@ -362,19 +504,27 @@ pub fn scan_board(serial: &str) -> io::Result<WifiDone> {
     };
     Ok(WifiDone {
         message,
-        error: false,
         aps: Some(aps),
     })
 }
 
-pub fn join_board(serial: &str, ssid: &str, pass: &str) -> io::Result<WifiDone> {
+pub fn join_board(
+    serial: &str,
+    ssid: &str,
+    pass: &str,
+    usage: &BoardUse,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<WifiDone> {
     let ssid_b = ssid.as_bytes();
     let pass_b = pass.as_bytes();
-    if !(1..=32).contains(&ssid_b.len()) || !(pass_b.is_empty() || (8..=63).contains(&pass_b.len()))
+    if !(1..=32).contains(&ssid_b.len())
+        || !(pass_b.is_empty() || (8..=63).contains(&pass_b.len()))
+        || ssid_b.contains(&0)
+        || pass_b.contains(&0)
     {
         return Err(io::Error::other("Wi-Fi 参数无效"));
     }
-    let dev = pipe(serial)?;
+    let dev = board(serial, usage, check)?;
     let mut packet = [0u8; 128];
     packet[0] = ssid_b.len() as u8;
     packet[1] = pass_b.len() as u8;
@@ -383,67 +533,58 @@ pub fn join_board(serial: &str, ssid: &str, pass: &str) -> io::Result<WifiDone> 
     let sent = dev.control(0x3e, 0, &mut packet);
     packet.zeroize();
     sent?;
-    let start = Instant::now();
-    loop {
-        thread::sleep(Duration::from_millis(250));
-        let net = read_status(&dev)?;
-        if net.state == 5 {
-            return Ok(WifiDone {
-                message: fail_text(net.fail).into(),
-                error: true,
-                aps: None,
-            });
-        }
-        if net.state == 3 || (net.ip != [0, 0, 0, 0] && net.state != 2) {
-            return Ok(WifiDone {
-                message: format!(
-                    "板卡已连接 {} · {}.{}.{}.{}",
-                    net.ssid, net.ip[0], net.ip[1], net.ip[2], net.ip[3]
-                ),
-                error: false,
-                aps: None,
-            });
-        }
-        if start.elapsed() > Duration::from_secs(22) {
-            return Ok(WifiDone {
-                message: fail_text(2).into(),
-                error: true,
-                aps: None,
-            });
-        }
-    }
+    let net = wait_status(&dev, Duration::from_secs(24), check, |net| {
+        net.state == 3 && net.saved && net.ip != [0; 4] && net.ssid == ssid
+    })?;
+    Ok(WifiDone {
+        message: format!(
+            "板卡已连接 {} · {}.{}.{}.{}",
+            net.ssid, net.ip[0], net.ip[1], net.ip[2], net.ip[3]
+        ),
+        #[cfg(feature = "gui")]
+        aps: None,
+    })
 }
 
 pub fn join_env(serial: &str) -> io::Result<()> {
     let ssid = env::var("TAUTOG_WIFI_SSID").map_err(|_| io::Error::other("缺少 Wi-Fi 名称"))?;
     let mut pass = env::var("TAUTOG_WIFI_PSK").map_err(|_| io::Error::other("缺少 Wi-Fi 密码"))?;
-    let result = join_board(serial, &ssid, &pass);
+    let usage = BoardUse::default();
+    let result = join_board(serial, &ssid, &pass, &usage, &|| Ok(()));
     pass.zeroize();
-    let done = result?;
-    if done.error {
-        Err(io::Error::other(done.message))
-    } else {
-        println!("{}", done.message);
-        Ok(())
-    }
+    usage.finish_cli(result.map(|done| println!("{}", done.message)))
 }
 
-pub fn forget_board(serial: &str) -> io::Result<WifiDone> {
-    let dev = pipe(serial)?;
+#[cfg(feature = "gui")]
+pub fn forget_board(
+    serial: &str,
+    usage: &BoardUse,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<WifiDone> {
+    let dev = board(serial, usage, check)?;
     dev.control(0x3f, 0, &mut [1])?;
+    wait_status(&dev, Duration::from_secs(4), check, |net| {
+        !net.saved && net.state == 6
+    })?;
     Ok(WifiDone {
         message: "已忘记板卡上的 Wi-Fi".into(),
-        error: false,
         aps: None,
     })
 }
 
-pub fn stop_board(serial: &str) -> io::Result<()> {
-    if !wireless::valid_serial(serial) {
-        return Ok(());
-    }
-    let dev = pipe(serial)?;
+fn release(dev: &Pipe, check: &impl Fn() -> io::Result<()>) -> io::Result<()> {
     dev.control(0x42, 0, &mut [1])?;
+    wait_status(dev, Duration::from_secs(5), check, |net| {
+        !net.holding && net.state == 0
+    })?;
+    Ok(())
+}
+
+pub fn stop_board(serial: &str) -> io::Result<()> {
+    let dev = Pipe::open(serial, || Ok(()))?;
+    if read_status(&dev)?.holding {
+        release(&dev, &|| Ok(()))?;
+    }
     Ok(())
 }
 
@@ -452,11 +593,8 @@ impl Endpoint {
         Self {
             inner: match &self.inner {
                 Inner::Usb(pipe) => Inner::Usb(pipe.duplicate()),
-                Inner::Net(net) => Inner::Net(NetLink {
-                    shared: net.shared.clone(),
-                }),
+                Inner::Net(net) => Inner::Net(net.duplicate()),
             },
-            pending: Vec::new(),
         }
     }
 
@@ -470,24 +608,10 @@ impl Endpoint {
 
 impl Read for Endpoint {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
+        match &mut self.inner {
+            Inner::Usb(pipe) => pipe.read(out),
+            Inner::Net(net) => net.read(out),
         }
-        if self.pending.is_empty() {
-            let mut buf = [0u8; 4096];
-            let n = match &mut self.inner {
-                Inner::Usb(pipe) => pipe.read(&mut buf)?,
-                Inner::Net(net) => net.read(&mut buf)?,
-            };
-            if n == 0 {
-                return Ok(0);
-            }
-            self.pending.extend_from_slice(&buf[..n]);
-        }
-        let n = out.len().min(self.pending.len());
-        out[..n].copy_from_slice(&self.pending[..n]);
-        self.pending.drain(..n);
-        Ok(n)
     }
 }
 
@@ -506,157 +630,46 @@ impl Write for Endpoint {
     }
 }
 
-impl NetLink {
-    fn stop(&self) {
-        self.shared.stopped.store(true, Ordering::Release);
-        if let Some(mut sock) = self.shared.sock.lock().unwrap().take() {
-            let _ = sock.close(None);
-        }
-    }
-
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.shared.stopped.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            if self
-                .shared
-                .deadline
-                .lock()
-                .unwrap()
-                .is_some_and(|deadline| Instant::now() >= deadline)
-                && self.shared.incoming.lock().unwrap().is_empty()
-            {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "公网等待超时"));
-            }
-            {
-                let mut incoming = self.shared.incoming.lock().unwrap();
-                if !incoming.is_empty() {
-                    let n = out.len().min(incoming.len());
-                    for (slot, byte) in out.iter_mut().zip(incoming.drain(..n)) {
-                        *slot = byte;
-                    }
-                    return Ok(n);
-                }
-            }
-            let mut guard = self.shared.sock.lock().unwrap();
-            let Some(sock) = guard.as_mut() else {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            };
-            match sock.read() {
-                Ok(Message::Binary(bytes)) => {
-                    drop(guard);
-                    self.shared.incoming.lock().unwrap().extend(bytes);
-                }
-                Ok(Message::Ping(bytes)) => {
-                    sock.send(Message::Pong(bytes)).map_err(ws_err)?;
-                }
-                Ok(Message::Pong(_)) => {}
-                Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => return Ok(0),
-                Err(tungstenite::Error::Io(e))
-                    if e.kind() == io::ErrorKind::TimedOut
-                        || e.kind() == io::ErrorKind::WouldBlock => {}
-                Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "公网帧类型无效")),
-                Err(e) => return Err(ws_err(e)),
-            }
-        }
-    }
-
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        if self.shared.stopped.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        let n = data.len().min(8192);
-        let mut guard = self.shared.sock.lock().unwrap();
-        let Some(sock) = guard.as_mut() else {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        };
-        sock.send(Message::Binary(data[..n].to_vec().into()))
-            .map_err(ws_err)?;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let mut guard = self.shared.sock.lock().unwrap();
-        if let Some(sock) = guard.as_mut() {
-            sock.flush().map_err(ws_err)?;
-        }
-        Ok(())
-    }
-}
-
-fn ws_err(err: tungstenite::Error) -> io::Error {
-    match err {
-        tungstenite::Error::Io(e) => e,
-        tungstenite::Error::ConnectionClosed => io::ErrorKind::UnexpectedEof.into(),
-        _ => io::Error::other("公网连接失败"),
-    }
-}
-
-fn arm_timeout(stream: &mut MaybeTlsStream<TcpStream>) {
-    let tcp = match stream {
-        MaybeTlsStream::Plain(tcp) => tcp,
-        MaybeTlsStream::Rustls(tls) => tls.get_mut(),
-        _ => return,
-    };
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(20)));
-}
-
-pub fn dial() -> io::Result<Endpoint> {
-    let settings = Settings::load()?;
-    if !valid_url(&settings.url) {
-        return Err(io::Error::other("公网地址无效"));
-    }
-    let (mut sock, _) = tungstenite::connect(&settings.url).map_err(|_| io::Error::other("公网连接失败"))?;
-    arm_timeout(sock.get_mut());
+pub fn dial(url: &str, wait: u8, secs: u8) -> io::Result<Endpoint> {
+    let link = NetLink::connect(
+        url,
+        Duration::from_secs(wait.into()),
+        Duration::from_secs(secs.into()),
+    )?;
     Ok(Endpoint {
-        inner: Inner::Net(NetLink {
-            shared: Arc::new(NetShared {
-                sock: Mutex::new(Some(sock)),
-                incoming: Mutex::new(VecDeque::new()),
-                stopped: AtomicBool::new(false),
-                deadline: Mutex::new(None),
-            }),
-        }),
-        pending: Vec::new(),
+        inner: Inner::Net(link),
     })
 }
 
-pub fn open_board(serial: &str, check: &impl Fn() -> io::Result<()>) -> io::Result<Endpoint> {
-    let settings = Settings::load()?;
-    if !valid_url(&settings.url) {
-        return Err(io::Error::other("公网地址无效"));
+pub(crate) fn ensure_streaming(pipe: &Pipe) -> io::Result<()> {
+    let status = read_status(pipe)?;
+    if status.state == 4 && status.streaming && !status.busy && status.holding {
+        return Ok(());
     }
-    let dev = Pipe::open(serial, check)?;
+    Err(board_failure(status.fail))
+}
+
+pub fn open_board(
+    serial: &str,
+    settings: &Settings,
+    secs: u8,
+    usage: &BoardUse,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<Endpoint> {
+    if !valid_name(&settings.name) {
+        return Err(io::Error::other("请先填写公网注册名称"));
+    }
+    let dev = board(serial, usage, check)?.with_timeout(secs);
     let mut packet = [0u8; 128];
     let url = settings.url.as_bytes();
     packet[..url.len()].copy_from_slice(url);
     dev.control(0x41, 0, &mut packet)?;
-    let start = Instant::now();
-    loop {
-        if let Err(error) = check() {
-            dev.stop();
-            return Err(error);
-        }
-        let net = read_status(&dev)?;
-        if net.streaming {
-            break;
-        }
-        if net.state == 5 {
-            return Err(io::Error::other(fail_text(net.fail)));
-        }
-        if start.elapsed() > Duration::from_secs(30) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "公网连接超时"));
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+    wait_status(&dev, Duration::from_secs(35), check, |net| {
+        net.state == 4 && net.streaming && net.holding
+    })?;
+    dev.monitor(ensure_streaming)?;
     Ok(Endpoint {
         inner: Inner::Usb(dev),
-        pending: Vec::new(),
     })
 }
 
@@ -711,72 +724,93 @@ fn derive(shared: &[u8], nonce: &[u8]) -> io::Result<[u8; 32]> {
     Ok(okm)
 }
 
-pub fn server_handshake(io: &mut impl ReadWrite, check: &impl Fn() -> io::Result<()>) -> io::Result<[u8; 32]> {
-    let settings = Settings::load()?;
-    if !valid_name(&settings.name) {
-        return Err(io::Error::other("请先填写公网注册名称"));
-    }
-    let allow = allowlist(&settings)?;
-    write_frame(io, SERVER, settings.name.as_bytes())?;
-    let (typ, _) = read_frame(io)?;
-    if typ != OK {
-        return Err(io::Error::other("公网登记失败"));
-    }
-    let mut seen = VecDeque::<[u8; 32]>::new();
-    loop {
-        check()?;
-        let (typ, payload) = read_frame(io)?;
-        if typ == BIND {
-            break;
-        }
-        if typ != FIND || payload.len() != 136 {
-            continue;
-        }
-        let cid = payload[..8].to_vec();
-        let body = &payload[8..];
-        let Ok(pk) = VerifyingKey::from_bytes(body[..32].try_into().unwrap()) else {
-            continue;
-        };
-        if allow.iter().all(|item| item.to_bytes() != pk.to_bytes()) {
-            continue;
-        }
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(&body[32..64]);
-        if seen.iter().any(|item| item == &nonce) {
-            continue;
-        }
-        let Ok(sig) = Signature::from_slice(&body[64..128]) else {
-            continue;
-        };
-        if pk.verify(&discover_message(&nonce, &pk.to_bytes()), &sig).is_err() {
-            continue;
-        }
-        if seen.len() == 32 {
-            seen.pop_front();
-        }
-        seen.push_back(nonce);
-        let mut offer = cid;
-        offer.extend_from_slice(settings.name.as_bytes());
-        write_frame(io, OFFER, &offer)?;
-    }
-    finish_bind(io, true, &settings.name, None, &allow)
+pub struct Registration {
+    name: String,
+    allow: Vec<VerifyingKey>,
 }
 
-pub fn client_handshake(
-    io: &mut impl ReadWrite,
-    remote: &str,
-    check: &impl Fn() -> io::Result<()>,
-) -> io::Result<[u8; 32]> {
-    if !valid_name(remote) {
-        return Err(io::Error::other("请选择公网主机"));
+fn register(io: &mut (impl Read + Write), role: u8, name: &[u8]) -> io::Result<()> {
+    write_frame(io, role, name)?;
+    let (typ, payload) = read_frame(io)?;
+    if typ != OK || !payload.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "公网登记失败"));
     }
-    let settings = Settings::load()?;
+    Ok(())
+}
+
+impl Registration {
+    pub fn start(io: &mut (impl Read + Write), settings: &Settings) -> io::Result<Self> {
+        if !valid_name(&settings.name) {
+            return Err(io::Error::other("请先填写公网注册名称"));
+        }
+        let allow = allowlist(settings)?;
+        register(io, SERVER, settings.name.as_bytes())?;
+        Ok(Self {
+            name: settings.name.clone(),
+            allow,
+        })
+    }
+
+    pub fn wait(
+        &self,
+        io: &mut (impl Read + Write),
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut seen = VecDeque::<[u8; 32]>::new();
+        loop {
+            check()?;
+            let (typ, payload) = read_frame(io)?;
+            if typ == BIND && payload.is_empty() {
+                // Confirm all queued discovery replies have left this stream.
+                return write_frame(io, OK, &[]);
+            }
+            if typ != FIND || payload.len() != 136 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "公网发现帧无效"));
+            }
+            let cid = payload[..8].to_vec();
+            let body = &payload[8..];
+            let Ok(pk) = VerifyingKey::from_bytes(body[..32].try_into().unwrap()) else {
+                continue;
+            };
+            if self
+                .allow
+                .iter()
+                .all(|item| item.to_bytes() != pk.to_bytes())
+            {
+                continue;
+            }
+            let mut nonce = [0u8; 32];
+            nonce.copy_from_slice(&body[32..64]);
+            if seen.iter().any(|item| item == &nonce) {
+                continue;
+            }
+            let Ok(sig) = Signature::from_slice(&body[64..128]) else {
+                continue;
+            };
+            if pk
+                .verify(&discover_message(&nonce, &pk.to_bytes()), &sig)
+                .is_err()
+            {
+                continue;
+            }
+            if seen.len() == 32 {
+                seen.pop_front();
+            }
+            seen.push_back(nonce);
+            let mut offer = cid;
+            offer.extend_from_slice(self.name.as_bytes());
+            write_frame(io, OFFER, &offer)?;
+        }
+    }
+
+    pub fn finish(&self, io: &mut (impl Read + Write)) -> Result<[u8; 32], HandshakeError> {
+        finish_bind(io, true, &self.name, None, &self.allow)
+    }
+}
+
+fn discover(io: &mut (impl Read + Write), settings: &Settings) -> io::Result<SigningKey> {
     let key = decode_key(&settings.seed).map_err(|_| io::Error::other("请先导入客户端私钥"))?;
-    write_frame(io, CLIENT, &[])?;
-    let (typ, _) = read_frame(io)?;
-    if typ != OK {
-        return Err(io::Error::other("公网登记失败"));
-    }
+    register(io, CLIENT, &[])?;
     let pk = key.verifying_key();
     let mut nonce = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -786,36 +820,56 @@ pub fn client_handshake(
     find.extend_from_slice(&nonce);
     find.extend_from_slice(&sig.to_bytes());
     write_frame(io, FIND, &find)?;
-    let start = Instant::now();
+    Ok(key)
+}
+
+fn offer_name(typ: u8, payload: Vec<u8>) -> io::Result<String> {
+    if typ == OFFER
+        && let Ok(name) = String::from_utf8(payload)
+        && valid_name(&name)
+    {
+        return Ok(name);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "公网主机列表无效",
+    ))
+}
+
+pub fn client_handshake(
+    io: &mut (impl Read + Write),
+    settings: &Settings,
+    remote: &str,
+    check: &impl Fn() -> io::Result<()>,
+) -> Result<[u8; 32], HandshakeError> {
+    if !valid_name(remote) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "请选择公网主机").into());
+    }
+    let key = discover(io, settings)?;
+    let mut selected = false;
     loop {
         check()?;
-        if start.elapsed() > Duration::from_secs(8) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "没有找到已授权的主机"));
-        }
         let (typ, payload) = read_frame(io)?;
-        if typ != OFFER {
-            continue;
-        }
-        let name = String::from_utf8(payload).unwrap_or_default();
-        if name == remote {
-            write_frame(io, SELECT, remote.as_bytes())?;
+        if selected && typ == BIND && payload.is_empty() {
             break;
         }
-    }
-    let (typ, _) = read_frame(io)?;
-    if typ != BIND {
-        return Err(io::Error::other("公网绑定失败"));
+        // Other hosts may have answered FIND before the relay saw SELECT.
+        let name = offer_name(typ, payload)?;
+        if !selected && name == remote {
+            write_frame(io, SELECT, remote.as_bytes())?;
+            selected = true;
+        }
     }
     finish_bind(io, false, remote, Some(&key), &[])
 }
 
 fn finish_bind(
-    io: &mut impl ReadWrite,
+    io: &mut (impl Read + Write),
     server: bool,
     name: &str,
     key: Option<&SigningKey>,
     allow: &[VerifyingKey],
-) -> io::Result<[u8; 32]> {
+) -> Result<[u8; 32], HandshakeError> {
     if server {
         let mut eph_c = [0u8; 32];
         io.read_exact(&mut eph_c)?;
@@ -831,17 +885,16 @@ fn finish_bind(
         let mut auth = [0u8; 96];
         io.read_exact(&mut auth)?;
         let pk = VerifyingKey::from_bytes(auth[..32].try_into().unwrap())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "客户端公钥无效"))?;
+            .map_err(|_| HandshakeError::Rejected)?;
         if allow.iter().all(|item| item.to_bytes() != pk.to_bytes()) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "客户端公钥未授权"));
+            return Err(HandshakeError::Rejected);
         }
-        let sig = Signature::from_slice(&auth[32..])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "客户端签名无效"))?;
+        let sig = Signature::from_slice(&auth[32..]).map_err(|_| HandshakeError::Rejected)?;
         let msg = bind_message(&eph_c, eph_s.as_bytes(), &nonce, name, &pk.to_bytes());
         pk.verify(&msg, &sig)
-            .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "客户端签名校验失败"))?;
+            .map_err(|_| HandshakeError::Rejected)?;
         let shared = secret.diffie_hellman(&PublicKey::from(eph_c));
-        derive(shared.as_bytes(), &nonce)
+        derive(shared.as_bytes(), &nonce).map_err(Into::into)
     } else {
         let key = key.ok_or_else(|| io::Error::other("请先导入客户端私钥"))?;
         let secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
@@ -861,53 +914,52 @@ fn finish_bind(
         io.write_all(&auth)?;
         io.flush()?;
         let shared = secret.diffie_hellman(&PublicKey::from(eph_s));
-        derive(shared.as_bytes(), &nonce)
+        derive(shared.as_bytes(), &nonce).map_err(Into::into)
     }
 }
 
+#[cfg(feature = "gui")]
 pub fn list_hosts() -> io::Result<Vec<String>> {
     let settings = Settings::load()?;
-    let key = decode_key(&settings.seed).map_err(|_| io::Error::other("请先导入客户端私钥"))?;
-    let mut io = dial()?;
-    write_frame(&mut io, CLIENT, &[])?;
-    let (typ, _) = read_frame(&mut io)?;
-    if typ != OK {
-        return Err(io::Error::other("公网登记失败"));
+    if !settings.has_key() {
+        return Err(io::Error::other("请先导入客户端私钥"));
     }
-    let pk = key.verifying_key();
-    let mut nonce = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let sig = key.sign(&discover_message(&nonce, &pk.to_bytes()));
-    let mut find = Vec::with_capacity(128);
-    find.extend_from_slice(pk.as_bytes());
-    find.extend_from_slice(&nonce);
-    find.extend_from_slice(&sig.to_bytes());
-    write_frame(&mut io, FIND, &find)?;
-    if let Inner::Net(net) = &io.inner {
-        *net.shared.deadline.lock().unwrap() = Some(Instant::now() + Duration::from_secs(2));
-    }
+    let mut link = NetLink::connect(
+        &settings.url,
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+    )?;
+    collect_hosts(&mut link, &settings, Duration::from_secs(2))
+}
+
+#[cfg(any(feature = "gui", test))]
+fn collect_hosts(
+    link: &mut NetLink,
+    settings: &Settings,
+    wait: Duration,
+) -> io::Result<Vec<String>> {
+    link.deadline = Some(Instant::now() + Duration::from_secs(5));
+    discover(link, settings)?;
+    let deadline = Instant::now() + wait;
+    link.deadline = Some(deadline);
     let mut names = Vec::new();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) {
-        match read_frame(&mut io) {
-            Ok((OFFER, payload)) => {
-                if let Ok(name) = String::from_utf8(payload) {
-                    if valid_name(&name) && !names.contains(&name) {
-                        names.push(name);
-                    }
+    while Instant::now() < deadline {
+        match read_frame(link) {
+            Ok((typ, payload)) => {
+                let name = offer_name(typ, payload)?;
+                if !names.contains(&name) {
+                    names.push(name);
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+            Err(e) => return Err(e),
         }
     }
+    names.sort();
     Ok(names)
 }
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
-
+#[cfg(feature = "gui")]
 pub fn serve_command(
     serial: &str,
     chunk: u8,
@@ -939,6 +991,7 @@ pub fn serve_command(
     Ok(command)
 }
 
+#[cfg(feature = "gui")]
 pub fn client_command(
     name: &str,
     chunk: u8,
@@ -969,78 +1022,7 @@ pub fn client_command(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn frames_keep_following_bytes() {
-        let mut raw = Vec::new();
-        write_frame(&mut raw, SERVER, b"lab").unwrap();
-        raw.extend_from_slice(b"tail");
-        let mut cur = io::Cursor::new(raw);
-        let (typ, payload) = read_frame(&mut cur).unwrap();
-        assert_eq!((typ, payload.as_slice()), (SERVER, b"lab".as_slice()));
-        let mut tail = [0; 4];
-        cur.read_exact(&mut tail).unwrap();
-        assert_eq!(&tail, b"tail");
-    }
-
-    #[test]
-    fn bind_agrees_and_rejects_other_keys() {
-        let server_key = SigningKey::from_bytes(&[9; 32]);
-        let client_key = SigningKey::from_bytes(&[4; 32]);
-        let allow = vec![client_key.verifying_key()];
-        let (client_r, server_w) = io::pipe().unwrap();
-        let (server_r, client_w) = io::pipe().unwrap();
-        let name = "lab";
-        let client = thread::spawn(move || {
-            let mut io = Duplex {
-                reader: client_r,
-                writer: client_w,
-            };
-            finish_bind(&mut io, false, name, Some(&client_key), &[])
-        });
-        let mut server_io = Duplex {
-            reader: server_r,
-            writer: server_w,
-        };
-        let server = finish_bind(&mut server_io, true, name, Some(&server_key), &allow).unwrap();
-        let client = client.join().unwrap().unwrap();
-        assert_eq!(server, client);
-        let stranger = SigningKey::from_bytes(&[5; 32]);
-        let (client_r, server_w) = io::pipe().unwrap();
-        let (server_r, client_w) = io::pipe().unwrap();
-        let client = thread::spawn(move || {
-            let mut io = Duplex {
-                reader: client_r,
-                writer: client_w,
-            };
-            finish_bind(&mut io, false, name, Some(&stranger), &[])
-        });
-        let mut server_io = Duplex {
-            reader: server_r,
-            writer: server_w,
-        };
-        let rejected = finish_bind(&mut server_io, true, name, None, &allow);
-        let _ = client.join();
-        assert!(rejected.is_err());
-    }
-
-    struct Duplex {
-        reader: io::PipeReader,
-        writer: io::PipeWriter,
-    }
-    impl Read for Duplex {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.reader.read(buf)
-        }
-    }
-    impl Write for Duplex {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.writer.write(buf)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.writer.flush()
-        }
-    }
-}
+#[cfg(test)]
+mod loopback;

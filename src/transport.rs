@@ -6,7 +6,6 @@ use crate::{
     },
     radio, wireless,
 };
-use zeroize::Zeroize;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::{
@@ -16,6 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::Zeroize;
 type Cipher = Arc<Mutex<snow::TransportState>>;
 const MAX: usize = 8192;
 use crate::proxy::{FRAME_ACK, FRAME_END, FRAME_TERM_WINDOW, PtyInput};
@@ -59,7 +59,7 @@ fn recv(r: &mut impl Read) -> io::Result<Vec<u8>> {
 // Credential rejection is a peer-verification result, never an I/O error
 // category. The listener's attempt budget depends on this distinction.
 #[derive(Debug)]
-enum HandshakeError {
+pub(crate) enum HandshakeError {
     Rejected,
     BeforeAuth(io::Error),
     Negotiation(io::Error),
@@ -365,8 +365,13 @@ pub enum Transport {
         pin: [u8; 6],
     },
     S2(String),
-    PublicServer { serial: String },
-    PublicClient { name: String },
+    PublicServer {
+        serial: String,
+        usage: crate::public::BoardUse,
+    },
+    PublicClient {
+        name: String,
+    },
 }
 enum Connection {
     Bluetooth(radio::Link),
@@ -493,7 +498,7 @@ impl Cancellation {
 enum Credential {
     Pin([u8; 6]),
     Board(wireless::Key),
-    Public(String),
+    Public(Box<crate::public::Settings>, String),
 }
 struct Listener {
     socket: radio::Link,
@@ -554,22 +559,37 @@ impl Transport {
                 let (link, key) = wireless::Link::open(&serial, secs, server, || cancel.check())?;
                 Ok((Connection::S2(link), Credential::Board(key)))
             }
-            Transport::PublicServer { serial } => {
-                let link = crate::public::open_board(&serial, &|| cancel.check())?;
-                Ok((Connection::Public(link), Credential::Public(String::new())))
+            Transport::PublicServer { serial, usage } => {
+                let settings = Box::new(crate::public::Settings::load()?);
+                let link = crate::public::open_board(&serial, &settings, secs, &usage, &|| {
+                    cancel.check()
+                })?;
+                Ok((
+                    Connection::Public(link),
+                    Credential::Public(settings, String::new()),
+                ))
             }
             Transport::PublicClient { name } => {
-                let link = dial_public(cancel, wait)?;
-                Ok((Connection::Public(link), Credential::Public(name)))
+                let settings = Box::new(crate::public::Settings::load()?);
+                if !settings.has_key() {
+                    return Err(io::Error::other("请先导入客户端私钥"));
+                }
+                let link = dial_public(cancel, settings.url.clone(), wait, secs)?;
+                Ok((Connection::Public(link), Credential::Public(settings, name)))
             }
         }
     }
 }
 
-fn dial_public(cancel: &Arc<Cancellation>, wait: u8) -> io::Result<crate::public::Endpoint> {
+fn dial_public(
+    cancel: &Arc<Cancellation>,
+    url: String,
+    wait: u8,
+    secs: u8,
+) -> io::Result<crate::public::Endpoint> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let _ = tx.send(crate::public::dial());
+        let _ = tx.send(crate::public::dial(&url, wait, secs));
     });
     let start = Instant::now();
     loop {
@@ -738,7 +758,7 @@ fn handshake_failure(e: HandshakeError, server: bool) -> Outcome {
         HandshakeError::Rejected => (End::Authentication, "身份验证失败，请核对设备和凭据".into()),
         HandshakeError::BeforeAuth(e) if !server && e.kind() == io::ErrorKind::UnexpectedEof => (
             End::Authentication,
-            "验证完成前对端已关闭，请核对配对码和设备连接".into(),
+            "验证完成前对端已关闭，请核对目标、凭据和设备连接".into(),
         ),
         HandshakeError::BeforeAuth(e) | HandshakeError::Negotiation(e) => io_failure(e),
     }
@@ -821,35 +841,43 @@ impl SessionRuntime {
         }
         emit(Phase::Authenticating, None, None, "正在验证对端");
         let (key, mode) = match cred {
-            Credential::Pin(pin) => {
-                with_timeout(cancel, self.wait, "身份验证超时", || {
-                    handshake(&mut link, pin, server, proxy)
-                })
-            }
+            Credential::Pin(pin) => with_timeout(cancel, self.wait, "身份验证超时", || {
+                handshake(&mut link, pin, server, proxy)
+            }),
             Credential::Board(key) => with_timeout(cancel, self.wait, "身份验证超时", || {
                 noise(&mut link, &*key, S2_PROLOGUE, server, proxy)
             }),
-            Credential::Public(name) => {
+            Credential::Public(settings, name) => {
                 let psk_result = match &mut link {
                     Connection::Public(ep) if server => {
-                        emit(Phase::Listening, None, None, "公网已登记，等待客户端");
-                        crate::public::server_handshake(ep, &|| cancel.check())
+                        with_timeout(cancel, self.wait, "公网登记超时", || {
+                            crate::public::Registration::start(ep, &settings)
+                                .map_err(HandshakeError::from)
+                        })
+                        .and_then(|registration| {
+                            emit(Phase::Listening, None, None, "公网已登记，等待客户端");
+                            registration.wait(ep, &|| cancel.check())?;
+                            with_timeout(cancel, self.wait, "身份验证超时", || {
+                                registration.finish(ep)
+                            })
+                        })
                     }
-                    Connection::Public(ep) => with_timeout(cancel, self.wait, "身份验证超时", || {
-                        crate::public::client_handshake(ep, &name, &|| cancel.check())
-                    }),
-                    _ => Err(io::Error::other("公网通道无效")),
+                    Connection::Public(ep) => {
+                        with_timeout(cancel, self.wait, "身份验证超时", || {
+                            crate::public::client_handshake(ep, &settings, &name, &|| {
+                                cancel.check()
+                            })
+                        })
+                    }
+                    _ => Err(io::Error::other("公网通道无效").into()),
                 };
-                match psk_result {
-                    Ok(mut psk) => {
-                        let result = with_timeout(cancel, self.wait, "身份验证超时", || {
-                            noise(&mut link, &psk, crate::public::PROLOGUE, server, proxy)
-                        });
-                        psk.zeroize();
-                        result
-                    }
-                    Err(error) => Err(HandshakeError::BeforeAuth(error)),
-                }
+                psk_result.and_then(|mut psk| {
+                    let result = with_timeout(cancel, self.wait, "身份验证超时", || {
+                        noise(&mut link, &psk, crate::public::PROLOGUE, server, proxy)
+                    });
+                    psk.zeroize();
+                    result
+                })
             }
         }
         .map_err(|e| handshake_failure(e, server))?;
@@ -1066,9 +1094,33 @@ fn terminal(
     result.map_err(io_failure)
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpStream;
+
+    // Exercise the same Noise handshake and record framing over the selected
+    // relay sockets, without a USB device or a real shell.
+    pub(crate) fn verify_public_records(
+        client: &mut (impl Read + Write),
+        server: &mut (impl Read + Write + Send),
+        client_psk: &[u8; 32],
+        server_psk: &[u8; 32],
+    ) {
+        use crate::public::PROLOGUE;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (key, mode) = noise(server, server_psk, PROLOGUE, true, true).unwrap();
+                assert!(matches!(mode, SessionMode::Mux { allow_proxy: true }));
+                let data = receive_record(server, &key).unwrap();
+                assert_eq!(data, vec![8; MAX - 16]);
+                send_record(server, &key, b"confirmed").unwrap();
+            });
+            let (key, mode) = noise(client, client_psk, PROLOGUE, false, true).unwrap();
+            assert!(matches!(mode, SessionMode::Mux { allow_proxy: true }));
+            send_record(client, &key, &[8; MAX - 16]).unwrap();
+            assert_eq!(receive_record(client, &key).unwrap(), b"confirmed");
+        });
+    }
 
     #[cfg(feature = "gui")]
     #[test]

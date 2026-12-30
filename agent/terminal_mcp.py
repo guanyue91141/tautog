@@ -302,7 +302,7 @@ async def terminal_status() -> dict:
 
 @app.tool()
 async def terminal_connect(pin: str = "") -> dict:
-    """共享桌面 Bash。同一 Agent 在本次终端内首次申请需确认，撤销后重新申请。仅新建蓝牙连接可传六位固定码。"""
+    """共享桌面 Bash。同一 Agent 在本次终端内首次申请需确认，撤销后重新申请。公网先在客户端选好已授权主机。仅新建蓝牙连接可传六位固定码。"""
     async with terminal.transaction():
         try:
             await terminal.connect(pin)

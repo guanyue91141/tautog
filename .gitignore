@@ -1,4 +1,5 @@
 /target/
+/relay/target/
 /交付/S2-Mini-Bridge-pair*.zip
 /交付/tautog-linux-amd64
 /交付/tautog-windows-amd64.exe

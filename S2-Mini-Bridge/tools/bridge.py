@@ -469,6 +469,19 @@ def diagnostics(dev):
             struct.unpack("<6IiI", data[32:]))
 
 
+def network_status(dev):
+    """Read the public control layout without displaying SSID, IP or credentials."""
+    data = dev.request(0xc1, 0x40, length=64)
+    states = ("idle", "scanning", "joining", "wifi", "wss", "failed", "setup")
+    if (len(data) != 64 or data[45] != 1 or data[0] >= len(states) or
+            data[2] > 1 or data[3] > 32 or data[40] > 6 or data[41] > 16 or
+            max(data[42:45]) > 1 or (data[0] == 5) != bool(data[40]) or
+            (data[42] and data[0] != 4) or (data[0] and not data[44]) or any(data[46:])):
+        raise ValueError("Invalid public network status")
+    return ("state=%s saved=%d aps=%d error=%d streaming=%d busy=%d holding=%d" %
+            (states[data[0]], data[2], data[41], data[40], data[42], data[43], data[44]))
+
+
 def fault(dev):
     data = dev.request(0xc1, 0x3a, length=64)
     if len(data) != 64 or data[:4] != b"UF03":
@@ -525,7 +538,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", type=int, default=0)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "status", "diag", "perf", "fault", "recv", "echo"):
+    for name in ("list", "status", "diag", "perf", "fault", "net", "recv", "echo"):
         sub.add_parser(name)
     for name in ("reboot", "bootloader"):
         sub.add_parser(name).add_argument("serial", help="12 hex digits from status")
@@ -560,7 +573,7 @@ def main():
             raise ValueError("Unsupported USB protocol")
         if role > 1 or not busy <= link <= 1:
             raise ValueError("Invalid wireless bridge status")
-        if args.cmd in ("status", "diag", "perf", "fault"):
+        if args.cmd in ("status", "diag", "perf", "fault", "net"):
             print("AP" if role else "Station", status[4:10].hex().upper(),
                   "TCP:", bool(link), "In use:", bool(busy))
             if args.cmd == "diag":
@@ -569,6 +582,8 @@ def main():
                 print(fault(dev))
             elif args.cmd == "perf":
                 print(performance(dev))
+            elif args.cmd == "net":
+                print(network_status(dev))
         elif busy:
             raise OSError("Wireless bridge is busy. Wait for the current session to finish and retry.")
         elif args.cmd in ("reboot", "bootloader"):

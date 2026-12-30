@@ -4,9 +4,11 @@ import subprocess
 import tempfile
 
 source = (Path(__file__).resolve().parents[1] / "src/radio.c").read_text(encoding="utf8")
-events = source[source.index("static portMUX_TYPE wifi_guard"):source.index("#endif\n\n#if BRIDGE_AP")]
+events = source[source.index("static bool external_mode;"):source.index("static wifi_config_t saved_pair;")]
+events += source[source.index("static portMUX_TYPE wifi_guard"):source.index("#endif\n\n#if BRIDGE_AP")]
 scoring = source[source.index("static const uint8_t candidates"):source.index("static uint8_t startup_channel")]
-retry = source[source.index("    bool associated ="):source.index("    if (!associated ||")]
+retry = source[source.index("    if (external_mode) return false;"):source.index("    esp_netif_ip_info_t ip = ")]
+retry += source[source.index("    bool associated ="):source.index("    if (!associated ||")]
 
 stubs = r"""
 #include <assert.h>
@@ -81,6 +83,14 @@ int main(void) {
     result = ESP_OK;
     assert(poll_station() < 0 && calls == 7);
     assert(poll_station() < 0 && calls == 7);
+    external_mode = true;
+    int64_t before = retry_at_us;
+    wifi_event(NULL, 0, WIFI_EVENT_STA_DISCONNECTED, NULL);
+    assert(!sta_connecting && retry_at_us == before);
+    now += 10000;
+    assert(poll_station() < 0 && calls == 7);
+    external_mode = false;
+    assert(poll_station() < 0 && calls == 8);
     return 0;
 }
 """

@@ -1,6 +1,6 @@
 ---
 name: tautog
-description: "Use the Tautog project MCP to inspect or operate the shared remote Bash terminal. Trigger whenever the user asks to connect, check a session, run a command, or troubleshoot a Tautog terminal reached through Bluetooth or an S2 wireless bridge."
+description: "Use the Tautog project MCP to inspect or operate the shared remote Bash terminal. Trigger whenever the user asks to connect, check a session, run a command, or troubleshoot a Tautog terminal reached through Bluetooth, an S2 wireless bridge or the public relay."
 compatibility: "Requires the enabled Codex MCP server named tautog."
 ---
 
@@ -11,7 +11,7 @@ Use this skill for the remote Bash session exposed by the Tautog desktop app. Th
 ## Session workflow
 
 1. Call `terminal_status()` first. If already connected, keep using that session. Otherwise call `terminal_connect()` and wait for the desktop approval when prompted.
-2. Omit `pin` for an existing session and for S2 wireless. Pass a six-digit string only when the user is setting up a new Bluetooth connection that needs its fixed code. Never invent or infer a pairing code.
+2. Omit `pin` for an existing session, S2 wireless or public mode. In public mode, the desktop client must have a private key and a selected authorized host. Its approval prompt shows the host name. The client uses its local network without a board. Pass a six-digit string only when the user is setting up a new Bluetooth connection that needs its fixed code. Never invent or infer a pairing code.
 3. Call `terminal_run(command, timeout)` for one non-interactive Bash command. Keep the command to one line and under 4000 bytes. Use a timeout from 1 to 45 seconds; 20 seconds is a suitable default for ordinary inspection.
 4. Leave the shared session connected when the task is done. Call `terminal_disconnect()` only when the user asks to release the MCP share. This revokes the Agent's access and leaves the desktop Bash and SOCKS5 running.
 

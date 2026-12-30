@@ -101,6 +101,10 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
     if (stage == CONTROL_STAGE_DATA && r->bmRequestType == 0x41) {
         if (public_out(r->bRequest)) {
             bool ok = public_submit(r->bRequest, payload, r->wLength);
+            if (ok && r->bRequest == 0x41) {
+                tud_printer_read_flush();
+                tud_printer_write_clear();
+            }
             memset(payload, 0, sizeof(payload));
             return ok;
         }

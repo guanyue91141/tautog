@@ -76,7 +76,7 @@ static void bridge(void *arg)
         watchdog_progress();
         if (public_pending() || public_holding()) {
             public_service();
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(1);
             continue;
         }
         if (tud_mounted() && !tud_suspended()) {
@@ -86,7 +86,7 @@ static void bridge(void *arg)
                 peer_close(fd, drained);
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(BRIDGE_AP ? 100 : 500));
+        if (!public_pending()) vTaskDelay(pdMS_TO_TICKS(BRIDGE_AP ? 100 : 500));
     }
 }
 
@@ -103,7 +103,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_register_shutdown_handler(usb_shutdown));
     usb_start();
     radio_start();
-    public_start();
+    public_start(buffers);
     // Keep the idle-task check and allow for bounded TCP connect/handshake time.
     esp_task_wdt_config_t wdt = {.timeout_ms = 12000, .idle_core_mask = 1,
                                 .trigger_panic = true};

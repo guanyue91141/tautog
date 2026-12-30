@@ -278,11 +278,31 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.fault(dev)
 
+    def test_network_status_is_read_only_and_omits_the_network_name(self):
+        dev = Mock()
+        status = bytearray(64)
+        status[:10] = bytes([4, 215, 1, 6]) + b"sample"
+        status[40:46] = bytes([0, 7, 1, 0, 1, 1])
+        dev.request.return_value = bytes(status)
+        self.assertEqual(bridge.network_status(dev),
+                         "state=wss saved=1 aps=7 error=0 streaming=1 busy=0 holding=1")
+        dev.request.assert_called_once_with(0xc1, 0x40, length=64)
+        for i, value in [(0, 7), (2, 2), (3, 33), (40, 1), (41, 17), (42, 2),
+                         (43, 2), (44, 0), (45, 0), (46, 1)]:
+            bad = status.copy()
+            bad[i] = value
+            dev.request.return_value = bytes(bad)
+            with self.assertRaises(ValueError):
+                bridge.network_status(dev)
+        dev.request.return_value = bytes(63)
+        with self.assertRaises(ValueError):
+            bridge.network_status(dev)
+
     def test_read_only_diagnostics(self):
         dev = Mock()
-        dev.request.return_value = struct.pack("<16s12I", b"0.3.9", 257, 3, 9, 4, *range(8))
+        dev.request.return_value = struct.pack("<16s12I", b"0.4.1", 257, 3, 9, 4, *range(8))
         self.assertEqual(bridge.diagnostics(dev),
-                         "firmware=0.3.9 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 in_done=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
+                         "firmware=0.4.1 links=257 expired=3 usb_full=9 tcp_wait=4 peak=0 in_done=1 tx=2 rx=3 wifi_lost=4 reason=5 rssi=6 sessions=7")
         dev.request.assert_called_once_with(0xc1, 0x34, length=64)
         for bad in (bytes(31), bytes(32), b"x" * 32):
             dev.request.return_value = bad
@@ -496,4 +516,5 @@ class Protocol(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    print("Offline tests using mock USB devices and simulated maintenance only", flush=True)
     unittest.main()

@@ -1,9 +1,0 @@
-﻿无线终端 0.4.6
-
-本次只需更新电脑端，已烧录的两块板可以继续使用。
-两台电脑各退出一次无线终端，分别替换对应系统的程序，保留原有设置。
-Windows x64 使用 tautog-windows-amd64.exe。
-Linux / UOS amd64 使用 tautog-linux-amd64，复制后执行 chmod +x ./tautog-linux-amd64。
-
-扫描、连接和维护均按 USB 控制协议 V3 识别板卡。手动刷新可查看板卡实际报告的固件版本。
-以后使用同一套配对凭据成对升级 AP 和 Station，只要 USB 协议保持不变，电脑端无需同步更新。

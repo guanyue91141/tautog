@@ -11,6 +11,8 @@ mod instance;
 #[path = "instance_windows.rs"]
 mod instance;
 mod proxy_browser;
+mod public_mode;
+use public_mode::{PublicBoard, WifiAction, WifiTask};
 mod session;
 mod sharing;
 pub(super) mod terminal;
@@ -201,6 +203,12 @@ enum Refresh {
     Manual,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsFile {
+    Main,
+    Public,
+}
+
 struct App {
     logo: Option<TextureHandle>,
     sharing: sharing::Sharing,
@@ -210,7 +218,7 @@ struct App {
     scan: Option<(Purpose, Scan)>,
     adapter_result: Option<Result<String, String>>,
     output_error: Option<String>,
-    load_error: Option<io::Error>,
+    load_error: Option<(SettingsFile, io::Error)>,
     save_error: Option<String>,
     boards: Vec<Board>,
     usb_scan: Option<Receiver<io::Result<wireless::Scan>>>,
@@ -240,7 +248,8 @@ struct App {
     aps: Vec<crate::public::Ap>,
     wifi_ssid: String,
     wifi_pass: String,
-    wifi_job: Option<Receiver<io::Result<crate::public::WifiDone>>>,
+    wifi_job: Option<WifiTask>,
+    public_board: PublicBoard,
     hosts: Vec<String>,
     host_name: String,
     host_job: Option<Receiver<io::Result<Vec<String>>>>,
@@ -257,31 +266,33 @@ impl App {
         app
     }
     fn startup(ctx: &Context, loaded: io::Result<Config>) -> Self {
-        match loaded {
-            Ok(cfg) => {
-                let mut app = Self::from_config(cfg);
-                match crate::public::Settings::load() {
-                    Ok(settings) => {
-                        if settings.active {
-                            app.cfg.wireless = true;
-                        }
-                        app.public_cfg = settings;
-                    }
-                    Err(error) => {
-                        app.init_mode(ctx);
-                        app.note(format!("公网设置无效，已忽略 · {error}"), true);
-                        return app;
-                    }
-                }
-                app.init_mode(ctx);
-                app
-            }
-            Err(e) => {
+        Self::startup_with(ctx, loaded, crate::public::Settings::load)
+    }
+    fn startup_with(
+        ctx: &Context,
+        loaded: io::Result<Config>,
+        public: impl FnOnce() -> io::Result<crate::public::Settings>,
+    ) -> Self {
+        let cfg = match loaded {
+            Ok(cfg) => cfg,
+            Err(error) => {
                 let mut app = Self::from_config(Config::default());
-                app.load_error = Some(e);
-                app
+                app.load_error = Some((SettingsFile::Main, error));
+                return app;
             }
+        };
+        let mut app = Self::from_config(cfg);
+        match public() {
+            Ok(settings) => {
+                if settings.active {
+                    app.cfg.wireless = true;
+                }
+                app.public_cfg = settings;
+                app.init_mode(ctx);
+            }
+            Err(error) => app.load_error = Some((SettingsFile::Public, error)),
         }
+        app
     }
     fn from_config(cfg: Config) -> Self {
         Self {
@@ -324,6 +335,7 @@ impl App {
             wifi_ssid: String::new(),
             wifi_pass: String::new(),
             wifi_job: None,
+            public_board: PublicBoard::default(),
             hosts: Vec::new(),
             host_name: String::new(),
             host_job: None,
@@ -343,6 +355,7 @@ impl App {
     fn idle(&self) -> bool {
         self.job.is_none()
             && self.wifi_job.is_none()
+            && !self.public_board.releasing()
             && !self.supervisor.recovering()
             && !self.pending_wireless_start
             && self.maintaining.is_none()
@@ -359,9 +372,7 @@ impl App {
             if self.cfg.server {
                 match self.board() {
                     None => self.note("请通过 USB 接入作为公网出口的 S2 板卡", false),
-                    Some(board) if board.busy => {
-                        self.note("板卡正在使用，等待上个会话结束", false)
-                    }
+                    Some(board) if board.busy => self.note("板卡正在使用，等待上个会话结束", false),
                     Some(_) if self.status.contains("正在检测") || self.status.is_empty() => {
                         self.note("板卡已接入，可作为公网出口", false)
                     }
@@ -385,10 +396,18 @@ impl App {
         self.note(msg, false);
     }
     fn select_board(&mut self, serial: String) {
+        if serial != self.cfg.board {
+            self.public_board.release();
+            self.clear_networks();
+        }
         self.cfg.board = serial;
         self.update_board_status();
     }
     fn init_mode(&mut self, ctx: &Context) {
+        self.clear_hosts();
+        self.clear_networks();
+        self.key_hex.zeroize();
+        self.extra_hex.clear();
         self.scan = None;
         self.adapter_result = None;
         self.output_error = None;
@@ -411,7 +430,17 @@ impl App {
             }
             .into(),
         ));
-        if self.cfg.wireless {
+        if self.uses_public_client() {
+            self.info.ready = self.public_cfg.has_key();
+            self.note(
+                if self.info.ready {
+                    "请刷新并选择公网主机"
+                } else {
+                    "请先导入客户端私钥"
+                },
+                false,
+            );
+        } else if self.cfg.wireless {
             self.note("正在检测 S2 无线板卡", false);
             self.scan_usb(ctx, false);
         } else {
@@ -420,7 +449,9 @@ impl App {
         }
     }
     fn scan_usb(&mut self, ctx: &Context, manual: bool) {
-        if self.job.is_some()
+        if self.uses_public_client()
+            || self.public_board.releasing()
+            || self.job.is_some()
             || self.maintaining.is_some()
             || self.confirm_board.is_some()
             || self.wifi_job.is_some()
@@ -686,7 +717,9 @@ impl App {
         });
     }
     fn refresh(&mut self, ctx: &Context) {
-        if self.cfg.wireless {
+        if self.uses_public_client() {
+            self.refresh_hosts(ctx);
+        } else if self.cfg.wireless {
             self.note("正在检测 S2 无线板卡", false);
             self.scan_usb(ctx, true);
         } else {
@@ -741,32 +774,28 @@ impl App {
         self.poll_with(ctx, Config::save);
     }
     fn poll_public_jobs(&mut self, ctx: &Context) {
-        if let Some(rx) = &self.wifi_job {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(io::Error::other("配网线程已退出")))
-                }
-            };
-            if let Some(result) = result {
-                self.wifi_job = None;
-                match result {
-                    Ok(done) => {
-                        if let Some(aps) = done.aps {
-                            if self.wifi_ssid.is_empty()
-                                && let Some(first) = aps.first()
-                            {
-                                self.wifi_ssid.clone_from(&first.ssid);
-                            }
-                            self.aps = aps;
-                        }
-                        self.note(done.message, done.error);
-                    }
-                    Err(error) => self.note(error.to_string(), true),
-                }
-                ctx.request_repaint();
+        if let Some(result) = self.public_board.poll() {
+            if let Err(error) = result {
+                self.note(format!("恢复板卡配对失败 · {error}"), true);
             }
+            self.next_scan = Instant::now();
+        }
+        if self.wifi_job.as_ref().is_some_and(WifiTask::finished) {
+            match self.wifi_job.take().unwrap().finish() {
+                Ok(done) => {
+                    if let Some(aps) = done.aps {
+                        if self.wifi_ssid.is_empty()
+                            && let Some(first) = aps.first()
+                        {
+                            self.wifi_ssid.clone_from(&first.ssid);
+                        }
+                        self.aps = aps;
+                    }
+                    self.note(done.message, false);
+                }
+                Err(error) => self.note(error.to_string(), true),
+            }
+            ctx.request_repaint();
         }
         if let Some(rx) = &self.host_job {
             let result = match rx.try_recv() {
@@ -780,6 +809,9 @@ impl App {
                 self.host_job = None;
                 match result {
                     Ok(hosts) => {
+                        if !hosts.contains(&self.host_name) {
+                            self.host_name.clear();
+                        }
                         if self.host_name.is_empty() && hosts.len() == 1 {
                             self.host_name.clone_from(&hosts[0]);
                         }
@@ -795,7 +827,11 @@ impl App {
     }
     fn poll_with(&mut self, ctx: &Context, persist: fn(&Config) -> io::Result<()>) {
         self.poll_public_jobs(ctx);
-        if self.cfg.wireless {
+        if self.cfg.wireless
+            && !self.uses_public_client()
+            && !self.public_board.releasing()
+            && self.wifi_job.is_none()
+        {
             self.poll_usb(ctx);
         }
         if let Some((purpose, rx)) = &self.scan {
@@ -884,12 +920,6 @@ impl App {
                         }
                         let stopping = id != self.supervisor.id;
                         if stopping {
-                            if self.public_cfg.active && server {
-                                let serial = self.cfg.board.clone();
-                                thread::spawn(move || {
-                                    let _ = crate::public::stop_board(&serial);
-                                });
-                            }
                             if reason == End::Worker {
                                 self.note(description, true)
                             } else {
@@ -908,6 +938,9 @@ impl App {
                         } else {
                             self.note(description, !reason.normal());
                         }
+                        if !self.supervisor.recovering() {
+                            self.public_board.release();
+                        }
                     }
                 }
             }
@@ -919,6 +952,15 @@ impl App {
         self.supervisor.finish(id, End::Missing);
     }
     fn start_stop(&mut self, ctx: &Context) {
+        if self.public_board.releasing() {
+            return;
+        }
+        if self.wifi_job.is_some() {
+            drop(self.wifi_job.take());
+            self.public_board.release();
+            self.note("已取消配网", false);
+            return;
+        }
         if !self.idle() {
             self.supervisor.stop();
             self.pending_wireless_start = false;
@@ -928,6 +970,7 @@ impl App {
                 job.stop();
                 self.note("正在关闭会话…", false);
             } else {
+                self.public_board.release();
                 self.note("已停止", false);
             }
             return;
@@ -963,6 +1006,9 @@ impl App {
         };
         match started {
             Ok(s) => {
+                if self.public_cfg.active && self.cfg.server {
+                    self.public_board.acquire(&self.cfg.board);
+                }
                 self.output_error = None;
                 self.vt = screen;
                 self.screen_published = false;
@@ -976,12 +1022,15 @@ impl App {
             }
             Err(e) => {
                 self.supervisor.finish(id, End::Configuration);
+                self.public_board.release();
                 self.note(e.to_string(), true);
             }
         }
     }
     fn selected_target(&self) -> &str {
-        if self.cfg.wireless {
+        if self.uses_public_client() {
+            &self.host_name
+        } else if self.cfg.wireless {
             &self.cfg.board
         } else {
             &self.cfg.mac
@@ -990,17 +1039,20 @@ impl App {
     fn session_button(&self, ui: &mut Ui, width: f32) -> bool {
         let idle = self.idle();
         let title = match (self.cfg.server, idle) {
+            _ if self.public_board.releasing() => "正在恢复配对…",
+            _ if self.wifi_job.is_some() => "取消配网",
             (true, true) => "开始监听",
             (true, false) => "停止服务",
             (false, true) => "连接终端",
             (false, false) => "断开连接",
         };
         let can_start = if !idle {
-            true
+            !self.public_board.releasing()
         } else if self.public_cfg.active && self.cfg.server {
             self.board().is_some_and(|board| !board.busy)
+                && crate::public::valid_name(&self.public_cfg.name)
         } else if self.public_cfg.active {
-            crate::public::valid_name(&self.host_name) && self.public_cfg.has_key()
+            self.public_client_ready()
         } else if !self.cfg.wireless {
             true
         } else {
@@ -1014,7 +1066,7 @@ impl App {
                 "session_action",
                 idle.then_some(self.supervisor.id),
                 self.cfg.server,
-                self.cfg.wireless,
+                self.medium(),
                 target,
             ),
             |ui| {
@@ -1078,9 +1130,13 @@ impl App {
             self.save_config();
         }
         ui.label(
-            RichText::new("使用烧录时绑定的板卡自动验证")
-                .color(SUB)
-                .size(13.),
+            RichText::new(if self.public_cfg.active {
+                "仅所选板卡接入外部 Wi-Fi"
+            } else {
+                "使用烧录时绑定的板卡自动验证"
+            })
+            .color(SUB)
+            .size(13.),
         );
     }
     fn board_dialog(&mut self, ctx: &Context) {
@@ -1145,43 +1201,15 @@ impl App {
         .then_some(self.cfg.proxy_port)
     }
 
-    fn spawn_wifi(&mut self, ctx: &Context, scan: bool) {
-        let serial = self.cfg.board.clone();
-        let ssid = self.wifi_ssid.clone();
-        let mut pass = if scan {
-            String::new()
-        } else {
-            std::mem::take(&mut self.wifi_pass)
-        };
-        let (tx, rx) = mpsc::channel();
-        self.wifi_job = Some(rx);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = if scan {
-                crate::public::scan_board(&serial)
-            } else {
-                let result = crate::public::join_board(&serial, &ssid, &pass);
-                pass.zeroize();
-                result
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-    }
-    fn spawn_forget(&mut self, ctx: &Context) {
-        let serial = self.cfg.board.clone();
-        let (tx, rx) = mpsc::channel();
-        self.wifi_job = Some(rx);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(crate::public::forget_board(&serial));
-            ctx.request_repaint();
-        });
-    }
     fn refresh_hosts(&mut self, ctx: &Context) {
-        if self.host_job.is_some() {
+        if self.host_job.is_some() || !self.uses_public_client() || !self.idle() {
             return;
         }
+        if !self.public_cfg.has_key() {
+            self.note("请先导入客户端私钥", true);
+            return;
+        }
+        self.note("正在查找已授权主机…", false);
         let (tx, rx) = mpsc::channel();
         self.host_job = Some(rx);
         let ctx = ctx.clone();
@@ -1190,22 +1218,19 @@ impl App {
             ctx.request_repaint();
         });
     }
-    fn public_wifi(&mut self, ui: &mut Ui, width: f32, ctx: &Context) {
+    fn public_wifi(&mut self, ui: &mut Ui, width: f32) {
         label(ui, "公网名称");
-        let previous = self.public_cfg.name.clone();
+        let mut name = self.public_cfg.name.clone();
         ui.add(
-            TextEdit::singleline(&mut self.public_cfg.name)
+            TextEdit::singleline(&mut name)
                 .hint_text("供客户端选择的名称")
                 .desired_width(width)
                 .margin(vec2(9., 7.)),
         );
-        if previous != self.public_cfg.name
-            && (self.public_cfg.name.is_empty() || crate::public::valid_name(&self.public_cfg.name))
-            && (previous.is_empty() || crate::public::valid_name(&previous))
-        {
-            if let Err(error) = self.public_cfg.save() {
-                self.note(error.to_string(), true);
-            }
+        if name != self.public_cfg.name {
+            let mut next = self.public_cfg.clone();
+            next.name = name;
+            self.save_public(next);
         }
         label(ui, "板卡 Wi-Fi");
         if !self.aps.is_empty() {
@@ -1242,21 +1267,51 @@ impl App {
                 .desired_width(f32::INFINITY)
                 .margin(vec2(9., 7.)),
         );
-        let ready = self.board().is_some_and(|board| !board.busy);
+        let ready = self.usb_scan.is_none() && self.board().is_some_and(|board| !board.busy);
         ui.horizontal(|ui| {
             if ui.add_enabled(ready, Button::new("扫描")).clicked() {
-                self.spawn_wifi(ctx, true);
+                self.start_wifi(WifiAction::Scan);
             }
             if ui
                 .add_enabled(ready && !self.wifi_ssid.is_empty(), Button::new("连接"))
                 .clicked()
             {
-                self.spawn_wifi(ctx, false);
+                self.start_wifi(WifiAction::Join);
             }
             if ui.add_enabled(ready, Button::new("忘记")).clicked() {
-                self.spawn_forget(ctx);
+                self.start_wifi(WifiAction::Forget);
             }
         });
+        label(ui, "额外授权公钥");
+        ui.add(
+            TextEdit::singleline(&mut self.extra_hex)
+                .hint_text("64 位十六进制公钥")
+                .desired_width(width)
+                .font(TextStyle::Monospace)
+                .margin(vec2(9., 7.)),
+        );
+        if ui.button("添加公钥").clicked() {
+            let mut next = self.public_cfg.clone();
+            match next.add_extra(&self.extra_hex) {
+                Ok(()) => {
+                    if self.save_public(next) {
+                        self.extra_hex.clear();
+                    }
+                }
+                Err(e) => self.note(e.to_string(), true),
+            }
+        }
+        for extra in self.public_cfg.extras().to_vec() {
+            ui.horizontal(|ui| {
+                if ui.button("移除").clicked() {
+                    let mut next = self.public_cfg.clone();
+                    next.remove_extra(&extra);
+                    self.save_public(next);
+                }
+                ui.add(Label::new(RichText::new(&extra).monospace().size(11.)).truncate())
+                    .on_hover_text(&extra);
+            });
+        }
     }
     fn public_client(&mut self, ui: &mut Ui, width: f32, ctx: &Context) {
         label(ui, "客户端私钥");
@@ -1270,21 +1325,18 @@ impl App {
         );
         if ui.button("导入私钥").clicked() {
             let mut hex = std::mem::take(&mut self.key_hex);
-            match self.public_cfg.set_key(&hex) {
+            let mut next = self.public_cfg.clone();
+            let result = next.set_key(&hex);
+            hex.zeroize();
+            match result {
                 Ok(()) => {
-                    hex.zeroize();
-                    match self.public_cfg.save() {
-                        Ok(()) => {
-                            let shown = self.public_cfg.public_hex().unwrap_or_default();
-                            self.note(format!("已导入，公钥 {shown}"), false);
-                        }
-                        Err(error) => self.note(error.to_string(), true),
+                    if self.save_public(next) {
+                        self.clear_hosts();
+                        self.info.ready = true;
+                        self.note("已导入客户端私钥，请刷新主机", false);
                     }
                 }
-                Err(error) => {
-                    hex.zeroize();
-                    self.note(error.to_string(), true);
-                }
+                Err(error) => self.note(error.to_string(), true),
             }
         }
         if let Some(pubkey) = self.public_cfg.public_hex() {
@@ -1296,35 +1348,6 @@ impl App {
             );
         } else {
             label(ui, "尚未导入私钥");
-        }
-        label(ui, "额外授权公钥");
-        ui.add(
-            TextEdit::singleline(&mut self.extra_hex)
-                .hint_text("64 位十六进制公钥")
-                .desired_width(width)
-                .font(TextStyle::Monospace)
-                .margin(vec2(9., 7.)),
-        );
-        if ui.button("添加公钥").clicked() {
-            match self.public_cfg.add_extra(&self.extra_hex) {
-                Ok(()) => {
-                    self.extra_hex.clear();
-                    if let Err(error) = self.public_cfg.save() {
-                        self.note(error.to_string(), true);
-                    }
-                }
-                Err(error) => self.note(error.to_string(), true),
-            }
-        }
-        let extras = self.public_cfg.extras().to_vec();
-        for extra in extras {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&extra).monospace().size(11.));
-                if ui.button("移除").clicked() {
-                    self.public_cfg.remove_extra(&extra);
-                    let _ = self.public_cfg.save();
-                }
-            });
         }
         label(ui, "已授权主机");
         let hosts = self.hosts.clone();
@@ -1377,14 +1400,14 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.cfg.server = mode;
+                        self.change_role(mode, &ctx);
                     }
                 }
             });
             ui.add_space(5.);
             if self.public_cfg.active && self.cfg.server {
                 self.board_picker(ui, width);
-                self.public_wifi(ui, width, &ctx);
+                self.public_wifi(ui, width);
             } else if self.public_cfg.active {
                 self.public_client(ui, width, &ctx);
             } else if self.cfg.wireless {
@@ -1944,7 +1967,9 @@ impl App {
             p.text(
                 center + vec2(0., 128.),
                 Align2::CENTER_CENTER,
-                if self.public_cfg.active {
+                if self.uses_public_client() {
+                    "导入客户端私钥，刷新并选择已授权主机"
+                } else if self.public_cfg.active {
                     "扫描外部 Wi-Fi，由板卡连接公网"
                 } else if self.cfg.wireless {
                     "接入配套的 S2 Mini，等待服务端监听"
@@ -1957,7 +1982,9 @@ impl App {
             p.text(
                 center + vec2(0., 154.),
                 Align2::CENTER_CENTER,
-                if self.public_cfg.active {
+                if self.uses_public_client() {
+                    "通过本机网络连接"
+                } else if self.public_cfg.active {
                     "电脑不加入该 Wi-Fi，退出后恢复配对模式"
                 } else if self.cfg.wireless {
                     "板卡自动验证，无需电脑加入热点"
@@ -2062,18 +2089,15 @@ impl App {
         if next == current {
             return;
         }
-        self.key_hex.zeroize();
-        self.wifi_pass.zeroize();
-        self.extra_hex.clear();
-        if current == 2 && self.cfg.server {
-            let serial = self.cfg.board.clone();
-            thread::spawn(move || {
-                let _ = crate::public::stop_board(&serial);
-            });
+        if self.public_cfg.active != (next == 2) {
+            let mut settings = self.public_cfg.clone();
+            settings.active = next == 2;
+            if !self.save_public(settings) {
+                return;
+            }
         }
-        self.public_cfg.active = next == 2;
+        self.public_board.release();
         self.cfg.wireless = next != 0;
-        let _ = self.public_cfg.save();
         self.init_mode(ui.ctx());
         self.save_config();
     }
@@ -2156,27 +2180,39 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         // Do not start discovery or auto-save until the user resolves a load failure.
-        if let Some(err) = &self.load_error {
+        if let Some((file, err)) = &self.load_error {
             let mut retry = false;
             let mut reset = false;
             CentralPanel::default().show(ctx, |ui| {
-                ui.heading("无法加载设置");
+                ui.heading(if *file == SettingsFile::Public {
+                    "无法加载公网设置 public.json"
+                } else {
+                    "无法加载设置"
+                });
                 ui.label(err.to_string());
                 ui.label("请检查设置文件后重试，或关闭窗口保留文件。");
                 retry = ui.button("重新读取").clicked();
                 if err.kind() == io::ErrorKind::InvalidData {
-                    ui.label("重置将覆盖设置文件，清除设备选择和保存的配对码。");
+                    ui.label(if *file == SettingsFile::Public {
+                        "重置公网设置将清除私钥、额外授权公钥、注册名称和自定义中继地址。"
+                    } else {
+                        "重置将清除设备选择和保存的配对码。"
+                    });
                     reset = ui.button("重置并继续").clicked();
                 }
             });
             if retry || reset {
-                let loaded = if reset {
-                    let cfg = Config::default();
-                    cfg.save().map(|()| cfg)
-                } else {
-                    Config::load()
-                };
-                *self = Self::startup(ctx, loaded);
+                if reset {
+                    let result = match file {
+                        SettingsFile::Public => crate::public::Settings::reset(),
+                        SettingsFile::Main => Config::default().save(),
+                    };
+                    if let Err(error) = result {
+                        self.load_error = Some((*file, error));
+                        return;
+                    }
+                }
+                *self = Self::startup(ctx, Config::load());
                 if self.load_error.is_none() {
                     self.listen(ctx)
                 }
@@ -2252,14 +2288,19 @@ impl eframe::App for App {
                     |ui| {
                         self.mode_switch(ui);
                         ui.add_space(6.);
-                        let scanning = if self.cfg.wireless {
+                        let scanning = if self.uses_public_client() {
+                            self.host_job.is_some()
+                        } else if self.cfg.wireless {
                             self.usb_scan.is_some() && self.refresh_mode != Refresh::Background
                         } else {
                             self.scan.is_some()
                         };
                         if ui
                             .add_enabled(
-                                !(scanning || self.cfg.wireless && self.job.is_some()),
+                                !(scanning
+                                    || self.cfg.wireless && self.job.is_some()
+                                    || self.public_board.releasing()
+                                    || self.wifi_job.is_some()),
                                 Button::new(if scanning { "读取中…" } else { "刷新" })
                                     .corner_radius(6),
                             )
@@ -2275,7 +2316,11 @@ impl eframe::App for App {
                                     format!(
                                         "USB · {} · {}",
                                         board.role(),
-                                        if board.busy { "使用中" } else { "公网出口" }
+                                        if board.busy {
+                                            "使用中"
+                                        } else {
+                                            "公网出口"
+                                        }
                                     ),
                                     !board.busy,
                                 ),

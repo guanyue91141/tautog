@@ -26,7 +26,7 @@ enum {
     NET_FAIL = 5,
     NET_SETUP = 6
 };
-enum { FAIL_NONE, FAIL_AUTH, FAIL_TIMEOUT, FAIL_WSS, FAIL_UNSAVED };
+enum { FAIL_NONE, FAIL_AUTH, FAIL_TIMEOUT, FAIL_WSS, FAIL_UNSAVED, FAIL_NVS, FAIL_RESTORE };
 enum { REQ_NONE, REQ_SCAN, REQ_JOIN, REQ_FORGET, REQ_OPEN, REQ_STOP };
 
 #define MAX_AP 16
@@ -43,12 +43,12 @@ static portMUX_TYPE pub_mux = portMUX_INITIALIZER_UNLOCKED;
 static StreamBufferHandle_t from_net;
 static esp_websocket_client_handle_t ws;
 static bool holding;
+static bool processing;
 static bool has_ip;
 static bool streaming;
 static bool pending_open;
 static bool want_save;
 static bool drop_ws;
-static bool overflow;
 static uint8_t request;
 static uint8_t state;
 static uint8_t fail;
@@ -126,8 +126,7 @@ static bool load_saved(uint8_t *name, uint8_t *name_len, uint8_t *pass, uint8_t 
     bool ok = nvs_get_blob(nvs, "ssid", name, &nlen) == ESP_OK && nlen >= 1 && nlen <= 32;
     if (ok) {
         esp_err_t err = nvs_get_blob(nvs, "psk", pass, &plen);
-        if (err == ESP_ERR_NVS_NOT_FOUND) plen = 0;
-        else ok = err == ESP_OK && (plen == 0 || (plen >= 8 && plen <= 63));
+        ok = err == ESP_OK && (plen == 0 || (plen >= 8 && plen <= 63));
     }
     nvs_close(nvs);
     if (!ok) {
@@ -139,62 +138,63 @@ static bool load_saved(uint8_t *name, uint8_t *name_len, uint8_t *pass, uint8_t 
     return true;
 }
 
-static void remember_current(void)
+static bool remember_current(void)
 {
     wifi_config_t cfg = {0};
-    if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) return;
-    uint8_t nlen = strnlen((char *)cfg.sta.ssid, 32);
-    uint8_t plen = strnlen((char *)cfg.sta.password, 64);
-    if (nlen < 1 || (plen != 0 && (plen < 8 || plen > 63))) {
-        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-        return;
-    }
     nvs_handle_t nvs;
-    if (nvs_open("tautog", NVS_READWRITE, &nvs) == ESP_OK) {
-        if (nvs_set_blob(nvs, "ssid", cfg.sta.ssid, nlen) == ESP_OK &&
-            nvs_set_blob(nvs, "psk", cfg.sta.password, plen) == ESP_OK)
-            nvs_commit(nvs);
+    if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) return false;
+    size_t nlen = strnlen((char *)cfg.sta.ssid, 32);
+    size_t plen = strnlen((char *)cfg.sta.password, 64);
+    bool ok = false;
+    if (nlen && (!plen || (plen >= 8 && plen <= 63)) &&
+        nvs_open("tautog", NVS_READWRITE, &nvs) == ESP_OK) {
+        ok = nvs_set_blob(nvs, "ssid", cfg.sta.ssid, nlen) == ESP_OK &&
+             nvs_set_blob(nvs, "psk", cfg.sta.password, plen) == ESP_OK &&
+             nvs_commit(nvs) == ESP_OK;
         nvs_close(nvs);
     }
-    portENTER_CRITICAL(&pub_mux);
-    status_ssid(cfg.sta.ssid, nlen);
-    saved = 1;
-    portEXIT_CRITICAL(&pub_mux);
     mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    return ok;
 }
 
-static void forget_saved(void)
+static bool erase_key(nvs_handle_t nvs, const char *key)
+{
+    esp_err_t err = nvs_erase_key(nvs, key);
+    return err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
+}
+
+static bool forget_saved(void)
 {
     nvs_handle_t nvs;
-    if (nvs_open("tautog", NVS_READWRITE, &nvs) == ESP_OK) {
-        nvs_erase_key(nvs, "ssid");
-        nvs_erase_key(nvs, "psk");
-        nvs_commit(nvs);
-        nvs_close(nvs);
-    }
-    portENTER_CRITICAL(&pub_mux);
-    saved = 0;
-    ssid_len = 0;
-    memset(ssid, 0, sizeof(ssid));
-    portEXIT_CRITICAL(&pub_mux);
+    if (nvs_open("tautog", NVS_READWRITE, &nvs) != ESP_OK) return false;
+    bool ok = erase_key(nvs, "ssid") && erase_key(nvs, "psk") && nvs_commit(nvs) == ESP_OK;
+    nvs_close(nvs);
+    return ok;
 }
 
 bool public_submit(uint8_t op, const uint8_t *data, uint16_t len)
 {
-    if (len != public_out_len(op)) return false;
+    if (!public_out(op) || len != public_out_len(op) || (len == 1 && data[0] != 1)) return false;
     if (op != 0x42 && pair_claimed()) return false;
     portENTER_CRITICAL(&pub_mux);
-    if (op == 0x3d) {
+    if (op == 0x42) {
+        // STOP supersedes a queued operation and is harmless on a paired board.
+        if (holding) request = REQ_STOP;
+        memset(join_pass, 0, sizeof(join_pass));
+    } else if (request != REQ_NONE || processing || state == NET_SCAN ||
+               state == NET_JOIN || state == NET_WSS || fail == FAIL_RESTORE) {
+        portEXIT_CRITICAL(&pub_mux);
+        return false;
+    } else if (op == 0x3d) {
         request = REQ_SCAN;
         holding = true;
     } else if (op == 0x3f) {
         request = REQ_FORGET;
         holding = true;
-    } else if (op == 0x42) {
-        request = REQ_STOP;
     } else if (op == 0x3e) {
         uint8_t nlen = data[0], plen = data[1];
-        if (nlen < 1 || nlen > 32 || !(plen == 0 || (plen >= 8 && plen <= 63))) {
+        if (nlen < 1 || nlen > 32 || !(plen == 0 || (plen >= 8 && plen <= 63)) ||
+            memchr(data + 2, 0, nlen) || memchr(data + 34, 0, plen)) {
             portEXIT_CRITICAL(&pub_mux);
             return false;
         }
@@ -244,6 +244,9 @@ bool public_fill(uint8_t op, uint16_t value, uint8_t *out, uint16_t len)
         out[40] = fail;
         out[41] = ap_count;
         out[42] = streaming;
+        out[43] = request != REQ_NONE || processing;
+        out[44] = holding;
+        out[45] = 1; // Public control layout
     } else {
         if (value >= ap_count) {
             portEXIT_CRITICAL(&pub_mux);
@@ -260,14 +263,20 @@ bool public_fill(uint8_t op, uint16_t value, uint8_t *out, uint16_t len)
     return true;
 }
 
-static void set_fail(uint8_t code)
+static void fail_locked(uint8_t code)
 {
-    portENTER_CRITICAL(&pub_mux);
+    want_save = false;
     streaming = false;
     state = NET_FAIL;
     fail = code;
     pending_open = false;
     drop_ws = true;
+}
+
+static void set_fail(uint8_t code)
+{
+    portENTER_CRITICAL(&pub_mux);
+    fail_locked(code);
     portEXIT_CRITICAL(&pub_mux);
 }
 
@@ -320,36 +329,36 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
     (void)base;
     if (id == WIFI_EVENT_SCAN_DONE) {
         uint16_t count = 20;
-        wifi_ap_record_t found[20];
+        // The ESP event loop has a small stack and serializes these callbacks.
+        static wifi_ap_record_t found[20];
         esp_err_t got = esp_wifi_scan_get_ap_records(&count, found);
         esp_wifi_clear_ap_list();
         portENTER_CRITICAL(&pub_mux);
-        if (got == ESP_OK) {
-            ap_count = 0;
-            for (uint16_t i = 0; i < count; ++i) add_ap(&found[i]);
-            sort_aps();
+        if (holding && state == NET_SCAN) {
+            if (got == ESP_OK) {
+                for (uint16_t i = 0; i < count; ++i) add_ap(&found[i]);
+                sort_aps();
+                state = has_ip ? NET_WIFI : NET_SETUP;
+            } else fail_locked(FAIL_TIMEOUT);
         }
-        if (state == NET_SCAN) state = has_ip ? NET_WIFI : NET_SETUP;
         portEXIT_CRITICAL(&pub_mux);
-    } else if (id == WIFI_EVENT_STA_DISCONNECTED && public_holding()) {
+    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *disc = data;
-        portENTER_CRITICAL(&pub_mux);
-        has_ip = false;
-        memset(ip, 0, sizeof(ip));
-        uint8_t now = state;
-        bool live = streaming;
-        portEXIT_CRITICAL(&pub_mux);
         if (disc->reason == WIFI_REASON_ASSOC_LEAVE) return;
-        if (now == NET_JOIN) {
-            bool auth = disc->reason == WIFI_REASON_AUTH_EXPIRE ||
-                        disc->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
-                        disc->reason == WIFI_REASON_AUTH_FAIL ||
-                        disc->reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
-                        disc->reason == WIFI_REASON_CONNECTION_FAIL;
-            set_fail(auth ? FAIL_AUTH : FAIL_TIMEOUT);
-        } else if (now == NET_WSS || live) {
-            set_fail(FAIL_TIMEOUT);
+        portENTER_CRITICAL(&pub_mux);
+        if (holding) {
+            has_ip = false;
+            memset(ip, 0, sizeof(ip));
+            if (state == NET_JOIN) {
+                bool auth = disc->reason == WIFI_REASON_AUTH_EXPIRE ||
+                            disc->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+                            disc->reason == WIFI_REASON_AUTH_FAIL ||
+                            disc->reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+                            disc->reason == WIFI_REASON_CONNECTION_FAIL;
+                fail_locked(auth ? FAIL_AUTH : FAIL_TIMEOUT);
+            } else if (state == NET_WSS || state == NET_WIFI) fail_locked(FAIL_TIMEOUT);
         }
+        portEXIT_CRITICAL(&pub_mux);
     }
 }
 
@@ -357,107 +366,112 @@ static void on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     (void)base;
-    if (id != IP_EVENT_STA_GOT_IP) return;
+    if (id != IP_EVENT_STA_GOT_IP || !public_holding()) return;
     const ip_event_got_ip_t *event = data;
-    const uint8_t *octets = (const uint8_t *)&event->ip_info.ip.addr;
     wifi_ap_record_t ap = {0};
-    int8_t level = 0;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) level = ap.rssi;
-    bool save = false;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return;
     portENTER_CRITICAL(&pub_mux);
-    memcpy(ip, octets, 4);
-    rssi = level;
-    has_ip = true;
-    fail = FAIL_NONE;
-    if (ap.ssid[0]) status_ssid(ap.ssid, strnlen((char *)ap.ssid, 32));
-    if (state == NET_JOIN || state == NET_SCAN || state == NET_SETUP || state == NET_FAIL)
-        state = NET_WIFI;
-    save = want_save;
-    want_save = false;
+    // The Station role also gets a private IP while it is paired.
+    if (holding && state == NET_JOIN && request != REQ_STOP &&
+        strnlen((char *)ap.ssid, 32) == ssid_len && !memcmp(ap.ssid, ssid, ssid_len)) {
+        memcpy(ip, &event->ip_info.ip.addr, 4);
+        rssi = ap.rssi;
+        has_ip = true;
+    }
     portEXIT_CRITICAL(&pub_mux);
-    if (save) remember_current();
 }
 
-static bool connect_saved(void)
+static void begin_join(bool save)
 {
-    uint8_t name[32] = {0}, pass[64] = {0}, nlen = 0, plen = 0;
-    if (!load_saved(name, &nlen, pass, &plen)) {
+    uint8_t nlen, plen, name[32], pass[64];
+    if (save) {
+        portENTER_CRITICAL(&pub_mux);
+        nlen = join_ssid_len;
+        plen = join_pass_len;
+        memcpy(name, join_ssid, sizeof(name));
+        memcpy(pass, join_pass, sizeof(pass));
+        memset(join_pass, 0, sizeof(join_pass));
+        portEXIT_CRITICAL(&pub_mux);
+    } else if (!load_saved(name, &nlen, pass, &plen)) {
         mbedtls_platform_zeroize(pass, sizeof(pass));
-        return false;
+        set_fail(FAIL_UNSAVED);
+        return;
     }
     wifi_config_t cfg = {0};
     memcpy(cfg.sta.ssid, name, nlen);
     memcpy(cfg.sta.password, pass, plen);
     cfg.sta.threshold.authmode = plen ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    bool ok = radio_enter_external() && esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK &&
-              esp_wifi_connect() == ESP_OK;
     mbedtls_platform_zeroize(pass, sizeof(pass));
+    bool ok = radio_enter_external();
+    if (ok) {
+        esp_wifi_disconnect();
+        ok = esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK;
+    }
     mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-    if (!ok) return false;
     portENTER_CRITICAL(&pub_mux);
     status_ssid(name, nlen);
     state = NET_JOIN;
     fail = FAIL_NONE;
+    has_ip = false;
+    memset(ip, 0, sizeof(ip));
+    want_save = save;
     join_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(20000);
     portEXIT_CRITICAL(&pub_mux);
-    return true;
+    if (!ok || esp_wifi_connect() != ESP_OK) set_fail(FAIL_TIMEOUT);
 }
 
 static void close_ws(void)
 {
-    overflow = false;
-    pend_len = pend_off = 0;
-    if (from_net) xStreamBufferReset(from_net);
+    portENTER_CRITICAL(&pub_mux);
+    streaming = false;
+    if (state == NET_WSS) state = has_ip ? NET_WIFI : NET_SETUP;
+    portEXIT_CRITICAL(&pub_mux);
     if (ws) {
         esp_websocket_client_stop(ws);
         esp_websocket_client_destroy(ws);
         ws = NULL;
     }
-    portENTER_CRITICAL(&pub_mux);
-    streaming = false;
-    portEXIT_CRITICAL(&pub_mux);
+    // The old producer is now gone. A new OPEN starts with empty queues.
+    pend_len = pend_off = 0;
+    xStreamBufferReset(from_net);
 }
 
 static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     (void)base;
+    portENTER_CRITICAL(&pub_mux);
+    if (state != NET_WSS || request == REQ_STOP) {
+        portEXIT_CRITICAL(&pub_mux);
+        return;
+    }
     if (id == WEBSOCKET_EVENT_CONNECTED) {
-        portENTER_CRITICAL(&pub_mux);
         streaming = true;
-        state = NET_WSS;
-        fail = FAIL_NONE;
-        pending_open = false;
-        portEXIT_CRITICAL(&pub_mux);
-    } else if (id == WEBSOCKET_EVENT_DATA) {
+    } else if (id == WEBSOCKET_EVENT_DISCONNECTED || id == WEBSOCKET_EVENT_ERROR ||
+               id == WEBSOCKET_EVENT_CLOSED || id == WEBSOCKET_EVENT_FINISH) {
+        fail_locked(FAIL_WSS);
+    }
+    portEXIT_CRITICAL(&pub_mux);
+    if (id == WEBSOCKET_EVENT_DATA) {
         const esp_websocket_event_data_t *event = data;
-        if (event->op_code == 0x2 && event->data_len > 0 && from_net) {
-            size_t sent = xStreamBufferSend(from_net, event->data_ptr, event->data_len, 0);
-            if (sent != event->data_len) {
-                portENTER_CRITICAL(&pub_mux);
-                overflow = true;
-                portEXIT_CRITICAL(&pub_mux);
-            }
+        if (event->op_code == 0x1) {
+            set_fail(FAIL_WSS);
+        } else if ((event->op_code == 0x2 || event->op_code == 0x0) && event->data_len > 0) {
+            size_t n = event->data_len;
+            if (xStreamBufferSend(from_net, event->data_ptr, n, 0) != n) set_fail(FAIL_WSS);
         }
-    } else if (id == WEBSOCKET_EVENT_DISCONNECTED || id == WEBSOCKET_EVENT_ERROR) {
-        portENTER_CRITICAL(&pub_mux);
-        bool live = streaming || state == NET_WSS;
-        streaming = false;
-        if (live && state != NET_FAIL) {
-            state = NET_FAIL;
-            fail = FAIL_WSS;
-        }
-        pending_open = false;
-        drop_ws = true;
-        portEXIT_CRITICAL(&pub_mux);
     }
 }
 
 static void open_ws(void)
 {
-    close_ws();
     portENTER_CRITICAL(&pub_mux);
-    drop_ws = false;
+    if (!has_ip || state == NET_FAIL || request == REQ_STOP) {
+        portEXIT_CRITICAL(&pub_mux);
+        return;
+    }
+    state = NET_WSS;
+    pending_open = false;
     portEXIT_CRITICAL(&pub_mux);
     esp_websocket_client_config_t cfg = {
         .uri = url,
@@ -472,128 +486,116 @@ static void open_ws(void)
     if (!ws ||
         esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, ws_event, NULL) != ESP_OK ||
         esp_websocket_client_start(ws) != ESP_OK) {
-        close_ws();
         set_fail(FAIL_WSS);
-        return;
+        close_ws();
     }
-    portENTER_CRITICAL(&pub_mux);
-    state = NET_WSS;
-    fail = FAIL_NONE;
-    portEXIT_CRITICAL(&pub_mux);
-}
-
-static void apply_join(void)
-{
-    uint8_t nlen, plen, name[32], pass[64];
-    portENTER_CRITICAL(&pub_mux);
-    nlen = join_ssid_len;
-    plen = join_pass_len;
-    memcpy(name, join_ssid, sizeof(name));
-    memcpy(pass, join_pass, sizeof(pass));
-    memset(join_pass, 0, sizeof(join_pass));
-    want_save = true;
-    portEXIT_CRITICAL(&pub_mux);
-    wifi_config_t cfg = {0};
-    memcpy(cfg.sta.ssid, name, nlen);
-    memcpy(cfg.sta.password, pass, plen);
-    cfg.sta.threshold.authmode = plen ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    bool ok = radio_enter_external() && esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK &&
-              esp_wifi_connect() == ESP_OK;
-    mbedtls_platform_zeroize(pass, sizeof(pass));
-    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-    if (!ok) {
-        set_fail(FAIL_TIMEOUT);
-        return;
-    }
-    portENTER_CRITICAL(&pub_mux);
-    status_ssid(name, nlen);
-    state = NET_JOIN;
-    fail = FAIL_NONE;
-    join_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(20000);
-    portEXIT_CRITICAL(&pub_mux);
 }
 
 static void restore_radio(void)
 {
     close_ws();
-    pending_open = false;
-    radio_restore_pair();
+    esp_wifi_scan_stop();
+    bool restored = radio_restore_pair();
     portENTER_CRITICAL(&pub_mux);
-    holding = false;
+    pending_open = drop_ws = want_save = false;
+    holding = !restored;
     has_ip = false;
-    streaming = false;
-    state = NET_IDLE;
-    fail = FAIL_NONE;
+    state = restored ? NET_IDLE : NET_FAIL;
+    fail = restored ? FAIL_NONE : FAIL_RESTORE;
     memset(ip, 0, sizeof(ip));
-    pend_len = pend_off = 0;
     portEXIT_CRITICAL(&pub_mux);
 }
 
-void public_service(void)
+static void handle_request(uint8_t req)
 {
-    uint8_t req = REQ_NONE;
-    portENTER_CRITICAL(&pub_mux);
-    req = request;
-    request = REQ_NONE;
-    portEXIT_CRITICAL(&pub_mux);
     if (req == REQ_STOP) {
         restore_radio();
-        return;
-    }
-    if (req == REQ_SCAN) {
+    } else if (req == REQ_SCAN) {
         if (radio_enter_external()) {
+            esp_wifi_scan_stop();
             portENTER_CRITICAL(&pub_mux);
             ap_count = 0;
             state = NET_SCAN;
             fail = FAIL_NONE;
             portEXIT_CRITICAL(&pub_mux);
             wifi_scan_config_t cfg = {.show_hidden = true};
-            esp_wifi_scan_stop();
             if (esp_wifi_scan_start(&cfg, false) != ESP_OK) set_fail(FAIL_TIMEOUT);
         } else set_fail(FAIL_TIMEOUT);
     } else if (req == REQ_JOIN) {
-        apply_join();
+        begin_join(true);
     } else if (req == REQ_FORGET) {
-        forget_saved();
+        if (!radio_enter_external()) {
+            set_fail(FAIL_TIMEOUT);
+            return;
+        }
+        if (!forget_saved()) {
+            set_fail(FAIL_NVS);
+            return;
+        }
         esp_wifi_disconnect();
         portENTER_CRITICAL(&pub_mux);
+        saved = 0;
+        ssid_len = 0;
+        memset(ssid, 0, sizeof(ssid));
         has_ip = false;
         memset(ip, 0, sizeof(ip));
-        if (state != NET_WSS) state = NET_SETUP;
+        state = NET_SETUP;
+        fail = FAIL_NONE;
         portEXIT_CRITICAL(&pub_mux);
     } else if (req == REQ_OPEN) {
-        bool up;
         portENTER_CRITICAL(&pub_mux);
         pending_open = true;
-        up = has_ip;
+        bool up = has_ip;
+        if (up) {
+            state = NET_WIFI;
+            fail = FAIL_NONE;
+        }
         portEXIT_CRITICAL(&pub_mux);
-        if (up) open_ws();
-        else if (!connect_saved()) set_fail(FAIL_UNSAVED);
+        if (!up) begin_join(false);
     }
+}
 
-    bool start = false;
-    bool drop = false;
-    bool failed = false;
+void public_service(void)
+{
     portENTER_CRITICAL(&pub_mux);
-    if (state == NET_JOIN && !has_ip && (int32_t)(xTaskGetTickCount() - join_deadline) >= 0) {
-        portEXIT_CRITICAL(&pub_mux);
-        set_fail(FAIL_TIMEOUT);
-    } else {
-        start = pending_open && has_ip && !ws && state != NET_FAIL;
-        drop = drop_ws;
-        drop_ws = false;
-        failed = overflow;
-        overflow = false;
-        portEXIT_CRITICAL(&pub_mux);
-    }
+    uint8_t req = request;
+    request = REQ_NONE;
+    processing = req != REQ_NONE;
+    bool drop = drop_ws;
+    drop_ws = false;
+    portEXIT_CRITICAL(&pub_mux);
     if (drop) close_ws();
-    if (start) open_ws();
-    if (failed) {
-        set_fail(FAIL_WSS);
-        close_ws();
-        return;
+    if (req != REQ_NONE) handle_request(req);
+
+    portENTER_CRITICAL(&pub_mux);
+    if (state == NET_JOIN && !has_ip && (int32_t)(xTaskGetTickCount() - join_deadline) >= 0)
+        fail_locked(FAIL_TIMEOUT);
+    bool joined = state == NET_JOIN && has_ip && request != REQ_STOP;
+    bool save = joined && want_save;
+    portEXIT_CRITICAL(&pub_mux);
+    // Complete NVS work on the bridge task before reporting NET_WIFI.
+    if (joined) {
+        bool ok = !save || remember_current();
+        portENTER_CRITICAL(&pub_mux);
+        want_save = false;
+        if (state == NET_JOIN && ok) {
+            saved = 1;
+            state = NET_WIFI;
+        } else if (!ok) {
+            has_ip = false;
+            fail_locked(FAIL_NVS);
+        }
+        portEXIT_CRITICAL(&pub_mux);
     }
-    if (!streaming || !ws) return;
+    portENTER_CRITICAL(&pub_mux);
+    bool start = pending_open && has_ip && state == NET_WIFI;
+    portEXIT_CRITICAL(&pub_mux);
+    if (start) open_ws();
+    portENTER_CRITICAL(&pub_mux);
+    processing = false;
+    bool active = streaming && request != REQ_STOP;
+    portEXIT_CRITICAL(&pub_mux);
+    if (!active || !ws) return;
 
     if (pend_off < pend_len) {
         uint32_t avail = tud_printer_write_available();
@@ -601,8 +603,7 @@ void public_service(void)
         if (n > avail) n = avail;
         if (n) pend_off += tud_printer_write(pend + pend_off, n);
         tud_printer_write_flush();
-        if (pend_off < pend_len) return;
-        pend_len = pend_off = 0;
+        if (pend_off == pend_len) pend_len = pend_off = 0;
     }
     if (from_net && pend_len == 0) {
         size_t n = xStreamBufferReceive(from_net, pend, sizeof(pend), 0);
@@ -622,11 +623,13 @@ void public_service(void)
     }
 }
 
-void public_start(void)
+void public_start(bridge_buffers_t *buffers)
 {
     esp_log_level_set("websocket_client", ESP_LOG_ERROR);
     esp_log_level_set("transport_ws", ESP_LOG_ERROR);
-    from_net = xStreamBufferCreate(16 * 1024, 1);
+    // Pair transfers and the public stream never own the radio concurrently.
+    static StaticStreamBuffer_t queue;
+    from_net = xStreamBufferCreateStatic(sizeof(buffers->rx), 1, buffers->rx, &queue);
     ESP_ERROR_CHECK(from_net ? ESP_OK : ESP_ERR_NO_MEM);
     uint8_t name[32] = {0}, pass[64] = {0}, nlen = 0, plen = 0;
     if (load_saved(name, &nlen, pass, &plen)) {

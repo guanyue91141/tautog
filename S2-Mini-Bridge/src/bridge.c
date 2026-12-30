@@ -233,6 +233,9 @@ bool transfer(int fd, bridge_buffers_t *buffers)
         watchdog_progress();
         snapshot_t current = session_snapshot();
         if (current.phase == S3_CLOSING) break;
+        // The USB task excludes CLAIM as soon as it accepts a public request.
+        // Return the idle socket to the bridge task so it can run that request.
+        if (current.phase == S3_ONLINE && public_holding()) break;
         // CLOSE follows an application acknowledgement. Drain any remaining
         // accepted OUT bytes, including an unsent short TCP write. The session
         // clock bounds a stalled drain, while RESET/ABORT stop it immediately.
