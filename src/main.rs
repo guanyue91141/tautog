@@ -17,6 +17,7 @@ mod radio;
 #[cfg(feature = "gui")]
 mod stop_pipe;
 mod terminal_output;
+mod public;
 mod transport;
 mod wireless;
 
@@ -70,6 +71,14 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+    if let Some(flag) = args.first().map(String::as_str) {
+        match flag {
+            "--public-join" | "--public-stop" | "--public-serve" | "--public-client" => {
+                return public_session(&args);
+            }
+            _ => {}
+        }
     }
     if args.len() < 7 {
         return Err(io::Error::other("请在图形界面中选择角色"));
@@ -147,6 +156,92 @@ fn run() -> io::Result<()> {
         exit_on_eof: server,
     };
     execute(runtime)
+}
+
+fn public_session(args: &[String]) -> io::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("--public-join") if args.len() == 2 => return public::join_env(&args[1]),
+        Some("--public-stop") if args.len() == 2 => return public::stop_board(&args[1]),
+        Some("--public-serve") | Some("--public-client") => {}
+        _ => return Err(io::Error::other("公网参数无效")),
+    }
+    let server = args[0] == "--public-serve";
+    let (medium, shell, chunk, timeout, wait, socks_port, allow_proxy) = if server {
+        if args.len() < 6 {
+            return Err(io::Error::other("公网服务参数不足"));
+        }
+        let mut allow_proxy = false;
+        for flag in &args[6..] {
+            match flag.as_str() {
+                "--allow-proxy" => allow_proxy = true,
+                _ => return Err(io::Error::other(format!("未知参数：{flag}"))),
+            }
+        }
+        (
+            transport::Transport::PublicServer {
+                serial: args[1].clone(),
+            },
+            Some(number(&args[4], 0, 2)?),
+            number(&args[2], 1, 8)?,
+            number(&args[3], 3, 120)?,
+            number(&args[5], 5, 90)?,
+            None,
+            allow_proxy,
+        )
+    } else {
+        if args.len() < 5 {
+            return Err(io::Error::other("公网客户端参数不足"));
+        }
+        if !public::valid_name(&args[1]) {
+            return Err(io::Error::other("请选择公网主机"));
+        }
+        let mut socks_port = None;
+        let mut rest = args[5..].iter();
+        while let Some(flag) = rest.next() {
+            match flag.as_str() {
+                "--socks" => {
+                    let raw = rest
+                        .next()
+                        .ok_or_else(|| io::Error::other("缺少 SOCKS5 端口号"))?;
+                    let port: u16 = raw
+                        .parse()
+                        .ok()
+                        .filter(|port| *port >= 1)
+                        .ok_or_else(|| io::Error::other("SOCKS5 端口号无效"))?;
+                    socks_port = Some(port);
+                }
+                _ => return Err(io::Error::other(format!("未知参数：{flag}"))),
+            }
+        }
+        (
+            transport::Transport::PublicClient {
+                name: args[1].clone(),
+            },
+            None,
+            number(&args[2], 1, 8)?,
+            number(&args[3], 3, 120)?,
+            number(&args[4], 5, 90)?,
+            socks_port,
+            false,
+        )
+    };
+    if server && !wireless::valid_serial(&args[1]) {
+        return Err(io::Error::other("请选择本机无线板卡"));
+    }
+    #[cfg(feature = "gui")]
+    let stop_pipe = stop_pipe::StopReader::receive()?;
+    execute(transport::SessionRuntime {
+        #[cfg(feature = "gui")]
+        stop_pipe,
+        medium,
+        shell,
+        kib: chunk,
+        secs: timeout,
+        wait,
+        socks_port,
+        allow_proxy,
+        exit_on_eof: server,
+    })
 }
 
 fn execute(runtime: transport::SessionRuntime) -> io::Result<()> {

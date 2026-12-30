@@ -22,27 +22,41 @@ void peer_close(int fd, bool drained)
     close(fd);
 }
 
+#if BRIDGE_AP
+static int listen_fd = -1;
+#endif
+
+void network_suspend(void)
+{
+#if BRIDGE_AP
+    if (listen_fd >= 0) {
+        close(listen_fd);
+        listen_fd = -1;
+    }
+#else
+#endif
+}
+
 int peer_socket(void)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(PORT)};
 #if BRIDGE_AP
-    static int server = -1;
-    if (server == -1) {
-        server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (server < 0) return -1;
+    if (listen_fd == -1) {
+        listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_fd < 0) return -1;
         int on = 1;
-        setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-        if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) || listen(server, 1)
-            || fcntl(server, F_SETFL, O_NONBLOCK) < 0) {
-            close(server);
-            server = -1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(listen_fd, 1)
+            || fcntl(listen_fd, F_SETFL, O_NONBLOCK) < 0) {
+            close(listen_fd);
+            listen_fd = -1;
             return -1;
         }
     }
-    int peer = accept(server, NULL, NULL);
+    int peer = accept(listen_fd, NULL, NULL);
     if (peer < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        close(server);
-        server = -1;
+        close(listen_fd);
+        listen_fd = -1;
     }
     return peer;
 #else

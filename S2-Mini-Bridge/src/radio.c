@@ -13,6 +13,12 @@
 #error Select ap or station
 #endif
 static esp_netif_t *network;
+static bool external_mode;
+static bool saved_pair_ok;
+static wifi_config_t saved_pair;
+#if BRIDGE_AP
+static esp_netif_t *extra_sta;
+#endif
 #if !BRIDGE_AP
 static portMUX_TYPE wifi_guard = portMUX_INITIALIZER_UNLOCKED;
 static bool sta_associated;
@@ -47,7 +53,8 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         diag_add(WIFI_LOST, 1);
         sta_associated = false;
-        defer_retry();
+        if (external_mode) sta_connecting = false;
+        else defer_retry();
     }
     portEXIT_CRITICAL(&wifi_guard);
 }
@@ -159,6 +166,7 @@ void radio_start(void)
 #if !BRIDGE_AP
 bool station_ready(uint32_t *gateway)
 {
+    if (external_mode) return false;
     esp_netif_ip_info_t ip = {0};
     wifi_ap_record_t ap;
     bool associated = false;
@@ -187,3 +195,47 @@ bool station_ready(uint32_t *gateway)
     return true;
 }
 #endif
+
+bool radio_enter_external(void)
+{
+    if (external_mode) return true;
+    wifi_interface_t iface = BRIDGE_AP ? WIFI_IF_AP : WIFI_IF_STA;
+    saved_pair_ok = esp_wifi_get_config(iface, &saved_pair) == ESP_OK;
+    network_suspend();
+#if BRIDGE_AP
+    if (!extra_sta) extra_sta = esp_netif_create_default_wifi_sta();
+    if (!extra_sta) return false;
+#endif
+    external_mode = true;
+    esp_wifi_stop();
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
+        external_mode = false;
+        return false;
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    return true;
+}
+
+void radio_restore_pair(void)
+{
+    if (!external_mode) return;
+    esp_wifi_stop();
+#if BRIDGE_AP
+    if (esp_wifi_set_mode(WIFI_MODE_AP) != ESP_OK) return;
+    if (saved_pair_ok) esp_wifi_set_config(WIFI_IF_AP, &saved_pair);
+#else
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) return;
+    if (saved_pair_ok) esp_wifi_set_config(WIFI_IF_STA, &saved_pair);
+    portENTER_CRITICAL(&wifi_guard);
+    sta_associated = false;
+    sta_connecting = false;
+    retry_at_us = 0;
+    backoff_s = 1;
+    portEXIT_CRITICAL(&wifi_guard);
+#endif
+    external_mode = false;
+    if (esp_wifi_start() != ESP_OK) return;
+#if !BRIDGE_AP
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
+}

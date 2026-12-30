@@ -92,7 +92,7 @@ bool session_control(uint8_t op, uint16_t role, const uint8_t token[32])
     portENTER_CRITICAL(&session_guard);
     TickType_t now = xTaskGetTickCount();
     expire_locked(now);
-    if (op == CLAIM3 && state.phase == S3_ONLINE && role >= 1 && role <= 4 &&
+    if (op == CLAIM3 && !public_holding() && state.phase == S3_ONLINE && role >= 1 && role <= 4 &&
         !memcmp(token, state.token, 16) && memcmp(token+16, state.token+16, 16)) {
         memcpy(state.token, token, 32);
         state.role = role;

@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "usb.c" "session.c" "radio.c" "network.c" "diagnostics.c" "fault.c" "schedule.c" "performance.c" "bridge.c" INCLUDE_DIRS ".")
+idf_component_register(SRCS "main.c" "usb.c" "session.c" "radio.c" "network.c" "diagnostics.c" "fault.c" "schedule.c" "performance.c" "bridge.c" "public.c" INCLUDE_DIRS ".")
 
 # Class 07 is served by TinyUSB's printer driver. esp_tinyusb has no Kconfig for it.
 set(printer_defs

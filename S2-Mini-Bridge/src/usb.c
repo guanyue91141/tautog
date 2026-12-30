@@ -77,7 +77,7 @@ void tud_printer_soft_reset_cb(uint8_t itf)
 
 bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_request_t const *r)
 {
-    static uint8_t payload[64];
+    static uint8_t payload[128];
     // Only this USB task accepts commands. A new SETUP cancels an incomplete OUT.
     static uint8_t armed;
     static bool restarting;
@@ -99,6 +99,11 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
         return true;
     }
     if (stage == CONTROL_STAGE_DATA && r->bmRequestType == 0x41) {
+        if (public_out(r->bRequest)) {
+            bool ok = public_submit(r->bRequest, payload, r->wLength);
+            memset(payload, 0, sizeof(payload));
+            return ok;
+        }
         if (maintenance) {
             uint8_t phase = session_snapshot().phase;
             // MAC followed by a nonzero two-byte suffix also rejects short packets.
@@ -132,6 +137,10 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
             if (r->wValue || r->wLength != 8) return false;
             return tud_control_xfer(port, r, payload, 8);
         }
+        if (public_out(r->bRequest)) {
+            if (r->wValue || r->wLength != public_out_len(r->bRequest)) return false;
+            return tud_control_xfer(port, r, payload, r->wLength);
+        }
         if (r->wLength != 32) return false;
         switch (r->bRequest) {
         case CLAIM3: case READY3: case KEEP3: case CLOSE3: case ABORT3:
@@ -139,8 +148,11 @@ bool tud_vendor_control_xfer_cb(uint8_t port, uint8_t stage, tusb_control_reques
         default: return false;
         }
     }
-    if (r->bmRequestType != 0xc1 || r->wValue) return false;
-    if (r->bRequest == DIAG3 && r->wLength == 64) {
+    if (r->bmRequestType != 0xc1) return false;
+    if (public_in(r->bRequest, r->wLength)) {
+        if (!public_fill(r->bRequest, r->wValue, payload, r->wLength)) return false;
+    } else if (r->wValue) return false;
+    else if (r->bRequest == DIAG3 && r->wLength == 64) {
         diag_read(payload);
     } else if (r->bRequest == PERF3 && r->wLength == 64) {
         perf_read(payload);

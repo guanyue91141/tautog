@@ -11,3 +11,4 @@
 /交付/tautog-linux-amd64-*.tar.gz
 /agent/__pycache__/
 /agent/.venv/
+/keys/default.key

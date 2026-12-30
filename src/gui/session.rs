@@ -301,40 +301,90 @@ impl Session {
         if !cfg.wireless && !valid_code(pin) {
             return Err(io::Error::other("请输入 6 位数字配对码"));
         }
-        let mut command = cfg.command()?;
+        let command = cfg.command()?;
+        let medium = if cfg.wireless { "S2" } else { "蓝牙" };
+        let target = if cfg.wireless {
+            cfg.board.clone()
+        } else if cfg.server {
+            "本机".into()
+        } else {
+            cfg.mac.clone()
+        };
+        let pin_bytes = if cfg.wireless {
+            Vec::new()
+        } else {
+            pin.as_bytes().to_vec()
+        };
+        Self::launch(id, cfg.server, medium, &target, command, &pin_bytes, ctx, screen)
+    }
+
+    pub fn start_public(
+        id: u64,
+        cfg: &Config,
+        settings: &crate::public::Settings,
+        remote: &str,
+        ctx: &egui::Context,
+        screen: super::terminal::Screen,
+    ) -> io::Result<Self> {
+        settings.save()?;
+        let (command, target) = if cfg.server {
+            if !crate::public::valid_name(&settings.name) {
+                return Err(io::Error::other("请先填写公网注册名称"));
+            }
+            (
+                crate::public::serve_command(
+                    &cfg.board,
+                    cfg.chunk,
+                    cfg.timeout,
+                    u8::try_from(cfg.shell).unwrap_or(0),
+                    cfg.connect,
+                    cfg.allow_proxy,
+                )?,
+                cfg.board.clone(),
+            )
+        } else {
+            if !settings.has_key() {
+                return Err(io::Error::other("请先导入客户端私钥"));
+            }
+            let socks = cfg.proxy_enabled.then_some(cfg.proxy_port);
+            (
+                crate::public::client_command(remote, cfg.chunk, cfg.timeout, cfg.connect, socks)?,
+                remote.to_owned(),
+            )
+        };
+        Self::launch(id, cfg.server, "公网", &target, command, b"", ctx, screen)
+    }
+
+    fn launch(
+        id: u64,
+        server: bool,
+        medium: &str,
+        target: &str,
+        mut command: Command,
+        pin: &[u8],
+        ctx: &egui::Context,
+        screen: super::terminal::Screen,
+    ) -> io::Result<Self> {
         command
             .env("TAUTOG_SESSION", id.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, stop_writer, desktop) = crate::stop_pipe::spawn(
-            &mut command,
-            if cfg.wireless { b"" } else { pin.as_bytes() },
-        )?;
+        let (mut child, stop_writer, desktop) = crate::stop_pipe::spawn(&mut command, pin)?;
         let (msg, rx) = mpsc::sync_channel(128);
         let tx = Input::default();
         let input = child.stdin.take().unwrap();
         // Only the client routes terminal bytes to Console::display. The
         // server journal receives system diagnostics only.
-        let medium = if cfg.wireless { "S2" } else { "蓝牙" };
-        let role = if cfg.server { "服务端" } else { "客户端" };
-        tx.1.lock().unwrap().journal().start(
-            &format!("{role} {medium}"),
-            if cfg.wireless {
-                &cfg.board
-            } else if cfg.server {
-                "本机"
-            } else {
-                &cfg.mac
-            },
-        );
+        let role = if server { "服务端" } else { "客户端" };
+        tx.1.lock().unwrap().journal().start(&format!("{role} {medium}"), target);
         let keys = tx.clone();
         thread::spawn(move || keys.forward(input));
         let mut out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
         let send = msg.clone();
         let replies = tx.clone();
-        let client = !cfg.server;
+        let client = !server;
         let wake = ctx.clone();
         thread::spawn(move || {
             if client {
@@ -434,7 +484,7 @@ impl Session {
             closing: None,
             tx,
             rx,
-            server: cfg.server,
+            server,
         })
     }
     pub fn stop(&mut self) {

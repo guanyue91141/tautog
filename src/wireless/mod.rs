@@ -26,7 +26,10 @@ const READ_SIZE: usize = 4096;
 type ReadBlock = Box<[u8; READ_SIZE]>;
 
 fn direction(request: u8) -> u8 {
-    if matches!(request, 0x31 | 0x32 | 0x33 | 0x35 | 0x38 | 0x3b | 0x3c) {
+    if matches!(
+        request,
+        0x31 | 0x32 | 0x33 | 0x35 | 0x38 | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f | 0x41 | 0x42
+    ) {
         0x41
     } else {
         0xc1
@@ -693,6 +696,134 @@ impl Write for Link {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.lease.check()
+    }
+}
+
+struct PipeInner {
+    dev: Box<dyn Usb>,
+    control: Mutex<()>,
+    timeout_ms: u32,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+pub struct Pipe {
+    inner: Arc<PipeInner>,
+    block: Option<ReadBlock>,
+    start: usize,
+    end: usize,
+}
+
+impl Pipe {
+    pub fn open(serial: &str, check: impl Fn() -> io::Result<()>) -> io::Result<Self> {
+        let target = serial.to_ascii_uppercase();
+        if !valid_serial(&target) {
+            return Err(io::Error::other("无线板卡序列号无效"));
+        }
+        let mut error = io::Error::new(
+            io::ErrorKind::NotFound,
+            "未找到选中的无线板卡，请检查 USB 连接",
+        );
+        check()?;
+        let mut candidates = devices(Some(&target), false, &check)?;
+        loop {
+            check()?;
+            let Some(item) = candidates.next() else { break };
+            match item {
+                Ok((board, dev)) if board.serial == target => {
+                    return Ok(Self {
+                        inner: Arc::new(PipeInner {
+                            dev: Box::new(dev),
+                            control: Mutex::new(()),
+                            timeout_ms: 15_000,
+                            stopped: std::sync::atomic::AtomicBool::new(false),
+                        }),
+                        block: None,
+                        start: 0,
+                        end: 0,
+                    });
+                }
+                Ok(_) => {}
+                #[cfg(target_os = "linux")]
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                Err(e) => error = io::Error::new(io::ErrorKind::WouldBlock, e),
+            }
+        }
+        Err(error)
+    }
+
+    pub fn duplicate(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            block: None,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    pub fn stop(&self) {
+        self.inner
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.inner.dev.abort();
+    }
+
+    pub fn control(&self, request: u8, value: u16, data: &mut [u8]) -> io::Result<()> {
+        if self.inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let _guard = self.inner.control.lock().unwrap();
+        self.inner
+            .dev
+            .control_exact(request, value, data)
+            .map_err(|e| io::Error::other(format!("板卡拒绝了该操作：{e}")))
+    }
+
+    fn stopped(&self) -> io::Result<()> {
+        if self.inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            Err(io::ErrorKind::ConnectionAborted.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Read for Pipe {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.start == self.end {
+            self.stopped()?;
+            let block = self.block.get_or_insert_with(|| Box::new([0; READ_SIZE]));
+            let n = self.inner.dev.read_block(block)?;
+            if n > READ_SIZE {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "USB 读取长度异常"));
+            }
+            self.start = 0;
+            self.end = n;
+        }
+        self.stopped()?;
+        let n = out.len().min(self.end - self.start);
+        out[..n].copy_from_slice(&self.block.as_ref().unwrap()[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.stopped()?;
+        let n = self
+            .inner
+            .dev
+            .write(&data[..data.len().min(8192)], self.inner.timeout_ms)?;
+        if n == 0 && !data.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "USB 写入返回零字节"));
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stopped()
     }
 }
 

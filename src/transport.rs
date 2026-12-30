@@ -6,6 +6,7 @@ use crate::{
     },
     radio, wireless,
 };
+use zeroize::Zeroize;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::{
@@ -364,16 +365,20 @@ pub enum Transport {
         pin: [u8; 6],
     },
     S2(String),
+    PublicServer { serial: String },
+    PublicClient { name: String },
 }
 enum Connection {
     Bluetooth(radio::Link),
     S2(wireless::Link),
+    Public(crate::public::Endpoint),
 }
 impl Read for Connection {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Bluetooth(x) => x.read(b),
             Self::S2(x) => x.read(b),
+            Self::Public(x) => x.read(b),
         }
     }
 }
@@ -382,12 +387,14 @@ impl Write for Connection {
         match self {
             Self::Bluetooth(x) => x.write(b),
             Self::S2(x) => x.write(b),
+            Self::Public(x) => x.write(b),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Bluetooth(x) => x.flush(),
             Self::S2(x) => x.flush(),
+            Self::Public(x) => x.flush(),
         }
     }
 }
@@ -396,12 +403,14 @@ impl Link for Connection {
         Ok(match self {
             Self::Bluetooth(x) => Self::Bluetooth(x.duplicate()?),
             Self::S2(x) => Self::S2(x.duplicate()),
+            Self::Public(x) => Self::Public(x.duplicate()),
         })
     }
     fn stop(&self) {
         match self {
             Self::Bluetooth(x) => x.stop(),
             Self::S2(x) => x.stop(),
+            Self::Public(x) => x.stop(),
         }
     }
 }
@@ -484,6 +493,7 @@ impl Cancellation {
 enum Credential {
     Pin([u8; 6]),
     Board(wireless::Key),
+    Public(String),
 }
 struct Listener {
     socket: radio::Link,
@@ -544,6 +554,33 @@ impl Transport {
                 let (link, key) = wireless::Link::open(&serial, secs, server, || cancel.check())?;
                 Ok((Connection::S2(link), Credential::Board(key)))
             }
+            Transport::PublicServer { serial } => {
+                let link = crate::public::open_board(&serial, &|| cancel.check())?;
+                Ok((Connection::Public(link), Credential::Public(String::new())))
+            }
+            Transport::PublicClient { name } => {
+                let link = dial_public(cancel, wait)?;
+                Ok((Connection::Public(link), Credential::Public(name)))
+            }
+        }
+    }
+}
+
+fn dial_public(cancel: &Arc<Cancellation>, wait: u8) -> io::Result<crate::public::Endpoint> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(crate::public::dial());
+    });
+    let start = Instant::now();
+    loop {
+        cancel.check()?;
+        if start.elapsed() >= Duration::from_secs(u64::from(wait)) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "公网连接超时"));
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err(io::Error::other("公网连接失败")),
         }
     }
 }
@@ -783,10 +820,38 @@ impl SessionRuntime {
             }
         }
         emit(Phase::Authenticating, None, None, "正在验证对端");
-        let (key, mode) = with_timeout(cancel, self.wait, "身份验证超时", || match cred {
-            Credential::Pin(pin) => handshake(&mut link, pin, server, proxy),
-            Credential::Board(key) => noise(&mut link, &*key, S2_PROLOGUE, server, proxy),
-        })
+        let (key, mode) = match cred {
+            Credential::Pin(pin) => {
+                with_timeout(cancel, self.wait, "身份验证超时", || {
+                    handshake(&mut link, pin, server, proxy)
+                })
+            }
+            Credential::Board(key) => with_timeout(cancel, self.wait, "身份验证超时", || {
+                noise(&mut link, &*key, S2_PROLOGUE, server, proxy)
+            }),
+            Credential::Public(name) => {
+                let psk_result = match &mut link {
+                    Connection::Public(ep) if server => {
+                        emit(Phase::Listening, None, None, "公网已登记，等待客户端");
+                        crate::public::server_handshake(ep, &|| cancel.check())
+                    }
+                    Connection::Public(ep) => with_timeout(cancel, self.wait, "身份验证超时", || {
+                        crate::public::client_handshake(ep, &name, &|| cancel.check())
+                    }),
+                    _ => Err(io::Error::other("公网通道无效")),
+                };
+                match psk_result {
+                    Ok(mut psk) => {
+                        let result = with_timeout(cancel, self.wait, "身份验证超时", || {
+                            noise(&mut link, &psk, crate::public::PROLOGUE, server, proxy)
+                        });
+                        psk.zeroize();
+                        result
+                    }
+                    Err(error) => Err(HandshakeError::BeforeAuth(error)),
+                }
+            }
+        }
         .map_err(|e| handshake_failure(e, server))?;
         let allowed = match mode {
             SessionMode::Terminal => None,
