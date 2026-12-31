@@ -618,7 +618,7 @@ impl Link {
         marker[4..].copy_from_slice(&self.lease.token);
         self.write_all(&marker)?;
         marker[..4].copy_from_slice(b"S3RX");
-        self.sync(&marker).map_err(|e| self.lease.map_err(e))?;
+        read_sync_marker(self, &marker).map_err(|e| self.lease.map_err(e))?;
         self.lease.controlled(|| self.lease.command(0x35, 0))
     }
     pub fn wait_ready(&self) -> io::Result<()> {
@@ -627,21 +627,26 @@ impl Link {
         }
         Ok(())
     }
-    fn sync(&mut self, marker: &[u8; 36]) -> io::Result<()> {
-        let mut window = [0; 36];
-        self.read_exact(&mut window)?;
-        // The budget counts discarded bytes, excluding the marker itself.
-        let mut remaining = 8192;
-        while &window != marker {
-            if remaining == 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "无线同步失败"));
-            }
-            remaining -= 1;
-            window.rotate_left(1);
-            self.read_exact(&mut window[35..])?;
+}
+
+// FIFO clear cannot retract an IN transfer already queued by the device.
+pub(crate) fn read_sync_marker<const N: usize>(
+    stream: &mut impl Read,
+    marker: &[u8; N],
+) -> io::Result<()> {
+    let mut window = [0; N];
+    stream.read_exact(&mut window)?;
+    // The budget counts discarded bytes, excluding the marker itself.
+    let mut remaining = 8192;
+    while &window != marker {
+        if remaining == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "无线同步失败"));
         }
-        Ok(())
+        remaining -= 1;
+        window.rotate_left(1);
+        stream.read_exact(&mut window[N - 1..])?;
     }
+    Ok(())
 }
 impl Read for Link {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -911,7 +916,7 @@ pub mod tests {
         impl Usb for Waiting {
             fn control(&self, op: u8, _: u16, out: &mut [u8]) -> io::Result<usize> {
                 assert_eq!((op, out.len()), (0x40, 64));
-                out[45] = 1;
+                out[45] = 2;
                 out[44] = 1;
                 if self.ready.load(Ordering::Acquire) {
                     out[0] = 5;
@@ -1160,7 +1165,7 @@ pub mod tests {
             bytes.extend_from_slice(&marker);
             bytes.push(42);
             let mut link = scripted_input(bytes.chunks(READ_SIZE).map(Vec::from).collect());
-            let result = link.sync(&marker);
+            let result = read_sync_marker(&mut link, &marker);
             let mut tail = Vec::new();
             if prefix <= 8192 {
                 result.unwrap();
@@ -1175,7 +1180,7 @@ pub mod tests {
         }
         let mut link = scripted_input(vec![vec![0; 4096], vec![0; 4096], vec![0; 36]]);
         assert_eq!(
-            link.sync(&marker).unwrap_err().kind(),
+            read_sync_marker(&mut link, &marker).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
@@ -1187,7 +1192,7 @@ pub mod tests {
         let mut second = vec![7; 28];
         second.resize(READ_SIZE, 42);
         let mut link = scripted_input(vec![first, vec![], second]);
-        link.sync(&[7; 36]).unwrap();
+        read_sync_marker(&mut link, &[7; 36]).unwrap();
         let mut buf = [0; 1025];
         link.read_exact(&mut buf).unwrap();
         assert_eq!(buf, [42; 1025]);

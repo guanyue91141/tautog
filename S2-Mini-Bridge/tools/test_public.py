@@ -30,6 +30,22 @@ typedef struct {
     int crt_bundle_attach, disable_auto_reconnect, ping_interval_sec, network_timeout_ms, buffer_size, task_stack;
 } esp_websocket_client_config_t;
 typedef void *esp_websocket_client_handle_t, *StreamBufferHandle_t;
+typedef void *esp_transport_handle_t;
+enum { IPPROTO_TCP=6, TCP_NODELAY=1 };
+static int connect_result, socket_fd=8, socket_calls, nodelay_calls, option_result, warnings;
+#define ESP_LOGW(...) ((void)++warnings)
+static int esp_transport_connect(void *t,const char *host,int port,int timeout_ms){
+    assert(t && !strcmp(host,"relay.test") && port==4443 && timeout_ms==10000);
+    return connect_result;
+}
+static int esp_transport_get_socket(void *t){
+    assert(t);socket_calls++;return socket_fd;
+}
+static int setsockopt(int fd,int level,int opt,const void *p,unsigned n){
+    assert(fd==8 && level==IPPROTO_TCP && opt==TCP_NODELAY);
+    assert(n==sizeof(int) && *(const int *)p==1);
+    nodelay_calls++;return option_result;
+}
 typedef int StaticStreamBuffer_t;
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
@@ -55,14 +71,14 @@ static int esp_wifi_stop(void){return 0;}
 #define esp_wifi_get_config(iface,p) ((void)(iface),*(p)=current,ESP_OK)
 #define esp_wifi_set_config(iface,p) (current=*(p),ESP_OK)
 #define esp_websocket_client_init(cfg) ((void *)(cfg)->uri)
-#define esp_websocket_client_stop(ws) ((void)0)
+#define esp_websocket_client_stop(ws) (++stopped)
+#define esp_websocket_client_close(ws,wait) (assert((wait)==750),++closed,close_err ? -1 : ESP_OK)
 #define esp_websocket_client_destroy(ws) (++destroyed)
 #define esp_websocket_client_is_connected(ws) true
 #define esp_websocket_client_send_bin(ws,p,n,ms) (net_sent+=(n),(n))
 #define xStreamBufferCreateStatic(n,t,buf,q) ((void)(q),(void *)(buf))
 #define xStreamBufferReset(q) (received=0)
-#define tud_printer_write_available() 1024
-#define tud_printer_write(p,n) (usb_out+=(n),(n))
+#define tud_printer_write_available() usb_space
 #define tud_printer_write_flush() ((void)0)
 enum {
   ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_NO_MEM, WIFI_IF_AP, WIFI_IF_STA, WIFI_MODE_AP, WIFI_MODE_STA,
@@ -73,6 +89,9 @@ enum {
   WEBSOCKET_EVENT_DATA, esp_crt_bundle_attach
 };
 static unsigned ticks, phase, destroyed, net_sent, usb_in, usb_out, received;
+static unsigned stopped, closed, usb_space=1024;
+static bool close_err;
+static uint8_t input[1024],output[128];
 static bool bad_nvs, start_err, overflow_test, fail_ws;
 static int current_mode;
 static wifi_config_t current = {.sta.ssid="pair"};
@@ -82,7 +101,13 @@ static esp_netif_t *esp_netif_create_default_wifi_sta(void){return &netif;}
 #endif
 static int esp_websocket_client_start(void *p){assert(p);return fail_ws ? -1 : ESP_OK;}
 static TickType_t xTaskGetTickCount(void){return ticks;}
-static unsigned tud_printer_read(void *p,unsigned n){(void)p;unsigned size=usb_in; usb_in=0;assert(size<=n);return size;}
+static unsigned tud_printer_read(void *p,unsigned n){
+    unsigned size=usb_in;usb_in=0;assert(size<=n);memcpy(p,input,size);return size;
+}
+static unsigned tud_printer_write(const void *p,unsigned n){
+    assert(n<=usb_space && usb_out+n<=sizeof(output));
+    memcpy(output+usb_out,p,n);usb_out+=n;return n;
+}
 static size_t xStreamBufferSend(void *q,const void *p,size_t n,int wait){
     (void)q;(void)p;(void)wait; if (overflow_test) return 0;
     received+=n;return n;
@@ -120,14 +145,15 @@ void network_suspend(void){}
 void schedule_wake(void){}
 snapshot_t session_snapshot(void){return (snapshot_t){.phase=phase};}
 static bridge_buffers_t buffers;
-static const uint8_t one[]={1}, endpoint[128]="wss://localhost/terminal";
+static const uint8_t one[]={1};
+static uint8_t endpoint[128]="wss://localhost/terminal";
 static uint8_t join[128]={4,8,'t','e','s','t',[34]='p','a','s','s','w','o','r','d'};
 static ip_event_got_ip_t address={.ip_info.ip.addr=0x04030201};
 static void got_ip(void){on_ip(NULL,0,IP_EVENT_STA_GOT_IP,&address);}
 static void status(unsigned expected,unsigned failure,bool busy){
     uint8_t buf[64];
     assert(public_fill(0x40,0,buf,64));
-    assert(buf[0]==expected && buf[40]==failure && buf[43]==busy && buf[45]==1);
+    assert(buf[0]==expected && buf[40]==failure && buf[43]==busy && buf[45]==2);
     assert(buf[44]==public_holding() && buf[42]==streaming && buf[2]==saved);
 }
 static void stop(void){
@@ -145,7 +171,16 @@ static void start_stream(void){
     assert(streaming && public_holding() && !public_submit(0x3d,one,1));
 }
 int main(void){
+    connect_result=-1;
+    assert(tautog_wss_connect(&buffers,"relay.test",4443,10000)==-1 && !socket_calls);
+    connect_result=0;
+    assert(tautog_wss_connect(&buffers,"relay.test",4443,10000)==0 && nodelay_calls==1 && !warnings);
+    socket_fd=-1;
+    assert(tautog_wss_connect(&buffers,"relay.test",4443,10000)==0 && nodelay_calls==1 && warnings==1);
+    socket_fd=8;option_result=-1;
+    assert(tautog_wss_connect(&buffers,"relay.test",4443,10000)==0 && nodelay_calls==2 && warnings==2);
     (void)netif;
+    memcpy(endpoint+120,"newopen1",8);
     public_start(&buffers);
     status(NET_IDLE,0,false);
     got_ip();assert(!has_ip);
@@ -156,7 +191,11 @@ int main(void){
     phase=S3_ONLINE;
     assert(!public_submit(0x3d,(const uint8_t[]){0},1));
     assert(!public_submit(0x3e,join,127));
-    assert(!public_submit(0x41,(const uint8_t[128]){"ws://localhost/"},128));
+    uint8_t bad[128];
+    memcpy(bad,endpoint,128);bad[0]='x';assert(!public_submit(0x41,bad,128));
+    memcpy(bad,endpoint,128);bad[119]=1;assert(!public_submit(0x41,bad,128));
+    memcpy(bad,endpoint,128);bad[127]=0;assert(!public_submit(0x41,bad,128));
+    assert(!public_submit(0x41,endpoint,127));
     assert(public_submit(0x3d,one,1) && !public_submit(0x3e,join,128));
     status(NET_IDLE,0,true);
     public_service();status(NET_SCAN,0,false);
@@ -184,11 +223,31 @@ int main(void){
     esp_websocket_event_data_t data={2,"abc",3};
     ws_event(NULL,0,WEBSOCKET_EVENT_DATA,&data);
     data.op_code=0;ws_event(NULL,0,WEBSOCKET_EVENT_DATA,&data);
+    // An in-flight old write, a split marker and a full IN FIFO must not leak.
+    memcpy(input,"oldP2TXoldopen1P2TXnew",22);usb_in=22;public_service();
+    assert(!net_sent && !usb_out && received==6);
+    usb_space=0;memcpy(input,"open1",5);usb_in=5;public_service();
+    assert(!net_sent && !usb_out && received==6);
+    usb_space=5;public_service();public_service();
+    assert(!net_sent && usb_out==10 && received==6);
+    public_service();assert(usb_out==12 && !memcmp(output,"P2RXnewopen1",12));
+    usb_space=1024;usb_out=0;
     usb_in=15;public_service();public_service();
     assert(net_sent==15 && usb_out==6);
     ws_event(NULL,0,WEBSOCKET_EVENT_CLOSED,NULL);
     status(NET_FAIL,FAIL_WSS,false);
-    public_service(); assert(!ws && destroyed==1);
+    public_service(); assert(!ws && destroyed==1 && stopped==1 && !closed);
+    memcpy(endpoint+120,"newopen3",8);
+    start_stream();memcpy(input,"P2TXnewopen1",12);usb_in=12;public_service();
+    assert(usb_out==6 && net_sent==15);
+    stop();assert(closed==1 && stopped==1);
+    memset(endpoint+24,'a',96);
+    start_stream();assert(strlen(url)==120);
+    close_err=true;stop();assert(closed==2 && stopped==2);close_err=false;
+    start_stream();
+    memset(input,0,sizeof(input));
+    for(int i=0;i<129;i++){usb_in=64;public_service();}
+    status(NET_FAIL,FAIL_WSS,false);assert(net_sent==15);stop();
     start_stream(); on_wifi(NULL,0,WIFI_EVENT_STA_DISCONNECTED,&disc);
     status(NET_FAIL,FAIL_TIMEOUT,false);
     ws_event(NULL,0,WEBSOCKET_EVENT_CONNECTED,NULL);assert(!streaming);

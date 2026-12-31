@@ -473,7 +473,7 @@ def network_status(dev):
     """Read the public control layout without displaying SSID, IP or credentials."""
     data = dev.request(0xc1, 0x40, length=64)
     states = ("idle", "scanning", "joining", "wifi", "wss", "failed", "setup")
-    if (len(data) != 64 or data[45] != 1 or data[0] >= len(states) or
+    if (len(data) != 64 or data[45] != 2 or data[0] >= len(states) or
             data[2] > 1 or data[3] > 32 or data[40] > 6 or data[41] > 16 or
             max(data[42:45]) > 1 or (data[0] == 5) != bool(data[40]) or
             (data[42] and data[0] != 4) or (data[0] and not data[44]) or any(data[46:])):

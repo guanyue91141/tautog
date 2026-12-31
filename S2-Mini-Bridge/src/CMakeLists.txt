@@ -20,3 +20,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE BRIDGE_VERSION="${PROJECT_VE
 # Bound FIFO submissions and track actual IN completion lengths without
 # modifying the pinned TinyUSB sources.
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=printerd_xfer_cb" "-Wl,--wrap=usbd_edpt_xfer_fifo")
+
+# Only the WebSocket component calls our connect hook. Its TLS transport
+# and all other components still use ESP-IDF's original connection code.
+idf_component_get_property(ws_client espressif__esp_websocket_client COMPONENT_LIB)
+target_compile_definitions(${ws_client} PRIVATE esp_transport_connect=tautog_wss_connect)

@@ -9,6 +9,8 @@
 #include "nvs.h"
 #include "mbedtls/platform_util.h"
 #include "esp_websocket_client.h"
+#include "esp_transport.h"
+#include "lwip/sockets.h"
 #include "esp_crt_bundle.h"
 #include "tusb.h"
 #include "bridge.h"
@@ -62,6 +64,11 @@ static uint8_t join_pass_len;
 static uint8_t join_ssid[32];
 static uint8_t join_pass[64];
 static char url[128];
+static uint8_t open_token[8];
+static struct {
+    uint8_t token[8], window[12];
+    unsigned used, skipped, sent;
+} usb_sync;
 static ap_t aps[MAX_AP];
 static uint8_t ap_count;
 static uint8_t pend[1024];
@@ -207,13 +214,15 @@ bool public_submit(uint8_t op, const uint8_t *data, uint16_t len)
         request = REQ_JOIN;
         holding = true;
     } else if (op == 0x41) {
-        size_t n = strnlen((const char *)data, len);
-        if (n < 8 || n > 120 || memcmp(data, "wss://", 6) || memchr(data, ' ', n)) {
+        size_t n = strnlen((const char *)data, 120);
+        if (n < 8 || memcmp(data, "wss://", 6) || memchr(data, ' ', n) ||
+            !(data[127] & 1) || memcmp(data + n, (const uint8_t[120]){0}, 120 - n)) {
             portEXIT_CRITICAL(&pub_mux);
             return false;
         }
         memset(url, 0, sizeof(url));
         memcpy(url, data, n);
+        memcpy(open_token, data + 120, sizeof(open_token));
         request = REQ_OPEN;
         holding = true;
     } else {
@@ -246,7 +255,7 @@ bool public_fill(uint8_t op, uint16_t value, uint8_t *out, uint16_t len)
         out[42] = streaming;
         out[43] = request != REQ_NONE || processing;
         out[44] = holding;
-        out[45] = 1; // Public control layout
+        out[45] = 2; // Public control layout
     } else {
         if (value >= ap_count) {
             portEXIT_CRITICAL(&pub_mux);
@@ -423,11 +432,15 @@ static void begin_join(bool save)
 static void close_ws(void)
 {
     portENTER_CRITICAL(&pub_mux);
+    bool connected = streaming && has_ip && state == NET_WSS;
     streaming = false;
     if (state == NET_WSS) state = has_ip ? NET_WIFI : NET_SETUP;
     portEXIT_CRITICAL(&pub_mux);
     if (ws) {
-        esp_websocket_client_stop(ws);
+        // Let the relay release this registration before the Wi-Fi radio switches.
+        if (!connected || !esp_websocket_client_is_connected(ws) ||
+            esp_websocket_client_close(ws, pdMS_TO_TICKS(750)) != ESP_OK)
+            esp_websocket_client_stop(ws);
         esp_websocket_client_destroy(ws);
         ws = NULL;
     }
@@ -463,6 +476,19 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
+// ESP-IDF sends the WebSocket header and payload in separate TLS writes.
+// Do not hold an interactive reply until the peer ACKs the small header.
+int tautog_wss_connect(esp_transport_handle_t transport, const char *host, int port, int timeout_ms)
+{
+    int result = esp_transport_connect(transport, host, port, timeout_ms);
+    if (result != 0) return result;
+    int fd = esp_transport_get_socket(transport);
+    int one = 1;
+    if (fd < 0 || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0)
+        ESP_LOGW("public", "cannot enable TCP_NODELAY");
+    return result;
+}
+
 static void open_ws(void)
 {
     portENTER_CRITICAL(&pub_mux);
@@ -472,6 +498,8 @@ static void open_ws(void)
     }
     state = NET_WSS;
     pending_open = false;
+    memset(&usb_sync, 0, sizeof(usb_sync));
+    memcpy(usb_sync.token, open_token, sizeof(open_token));
     portEXIT_CRITICAL(&pub_mux);
     esp_websocket_client_config_t cfg = {
         .uri = url,
@@ -555,6 +583,40 @@ static void handle_request(uint8_t req)
     }
 }
 
+// Clearing the TinyUSB FIFOs cannot revoke a transfer already in an endpoint.
+// Do not pass data in either direction until this OPEN's marker is echoed.
+static bool sync_public_usb(void)
+{
+    const unsigned size = sizeof(usb_sync.window);
+    if (usb_sync.sent == size) return true;
+    if (usb_sync.used < size) {
+        uint8_t buf[64];
+        size_t n = tud_printer_read(buf, sizeof(buf));
+        for (size_t i = 0; i < n; ++i) {
+            usb_sync.window[usb_sync.used++] = buf[i];
+            if (usb_sync.used < size) continue;
+            if (!memcmp(usb_sync.window, "P2TX", 4) &&
+                !memcmp(usb_sync.window + 4, usb_sync.token, sizeof(usb_sync.token))) {
+                memcpy(usb_sync.window, "P2RX", 4);
+                break;
+            }
+            if (++usb_sync.skipped > 8192) {
+                set_fail(FAIL_WSS);
+                return false;
+            }
+            memmove(usb_sync.window, usb_sync.window + 1, size - 1);
+            usb_sync.used--;
+        }
+        if (usb_sync.used < size) return false;
+    }
+    unsigned n = size - usb_sync.sent;
+    unsigned avail = tud_printer_write_available();
+    if (n > avail) n = avail;
+    if (n) usb_sync.sent += tud_printer_write(usb_sync.window + usb_sync.sent, n);
+    tud_printer_write_flush();
+    return false;
+}
+
 void public_service(void)
 {
     portENTER_CRITICAL(&pub_mux);
@@ -595,7 +657,7 @@ void public_service(void)
     processing = false;
     bool active = streaming && request != REQ_STOP;
     portEXIT_CRITICAL(&pub_mux);
-    if (!active || !ws) return;
+    if (!active || !ws || !sync_public_usb()) return;
 
     if (pend_off < pend_len) {
         uint32_t avail = tud_printer_write_available();

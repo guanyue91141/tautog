@@ -851,8 +851,7 @@ impl SessionRuntime {
                 let psk_result = match &mut link {
                     Connection::Public(ep) if server => {
                         with_timeout(cancel, self.wait, "公网登记超时", || {
-                            crate::public::Registration::start(ep, &settings)
-                                .map_err(HandshakeError::from)
+                            ep.register_board(&settings).map_err(HandshakeError::from)
                         })
                         .and_then(|registration| {
                             emit(Phase::Listening, None, None, "公网已登记，等待客户端");

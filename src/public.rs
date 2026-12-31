@@ -25,7 +25,7 @@ use zeroize::Zeroize;
 use crate::wireless;
 use crate::{transport::HandshakeError, wireless::Pipe};
 
-pub const DEFAULT_URL: &str = "wss://tautog.guanyue.top/pJZpQdiRsQG4RdDB7iJr";
+pub const DEFAULT_URL: &str = "wss://tautog.guanyue233.cn/pJZpQdiRsQG4RdDB7iJr";
 pub const BUILTIN_PUB: &str = "6ff07bda59f8a2de7b07ecce05fa148d4a4a8eb18bc5f80c9dd26588850b93df";
 pub const PROLOGUE: &[u8] = b"tautog/public/v1";
 const SERVER: u8 = 1;
@@ -85,7 +85,7 @@ pub struct Endpoint {
 }
 
 enum Inner {
-    Usb(Pipe),
+    Usb(Pipe, [u8; 8]),
     Net(NetLink),
 }
 
@@ -358,7 +358,7 @@ struct NetStatus {
 
 fn parse_net(data: &[u8]) -> io::Result<NetStatus> {
     if data.len() != 64
-        || data[45] != 1
+        || data[45] != 2
         || data[0] > 6
         || data[2] > 1
         || data[3] > 32
@@ -592,7 +592,7 @@ impl Endpoint {
     pub fn duplicate(&self) -> Self {
         Self {
             inner: match &self.inner {
-                Inner::Usb(pipe) => Inner::Usb(pipe.duplicate()),
+                Inner::Usb(pipe, token) => Inner::Usb(pipe.duplicate(), *token),
                 Inner::Net(net) => Inner::Net(net.duplicate()),
             },
         }
@@ -600,16 +600,34 @@ impl Endpoint {
 
     pub fn stop(&self) {
         match &self.inner {
-            Inner::Usb(pipe) => pipe.stop(),
+            Inner::Usb(pipe, _) => pipe.stop(),
             Inner::Net(net) => net.stop(),
         }
     }
+
+    pub fn register_board(&mut self, settings: &Settings) -> io::Result<Registration> {
+        let Inner::Usb(pipe, token) = &mut self.inner else {
+            return Err(io::Error::other("公网登记需要板卡"));
+        };
+        sync_board(pipe, token)?;
+        Registration::start(pipe, settings)
+    }
+}
+
+fn sync_board(io: &mut (impl Read + Write), token: &[u8; 8]) -> io::Result<()> {
+    let mut marker = [0; 12];
+    marker[..4].copy_from_slice(b"P2TX");
+    marker[4..].copy_from_slice(token);
+    io.write_all(&marker)?;
+    io.flush()?;
+    marker[..4].copy_from_slice(b"P2RX");
+    crate::wireless::read_sync_marker(io, &marker)
 }
 
 impl Read for Endpoint {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match &mut self.inner {
-            Inner::Usb(pipe) => pipe.read(out),
+            Inner::Usb(pipe, _) => pipe.read(out),
             Inner::Net(net) => net.read(out),
         }
     }
@@ -618,13 +636,13 @@ impl Read for Endpoint {
 impl Write for Endpoint {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         match &mut self.inner {
-            Inner::Usb(pipe) => pipe.write(data),
+            Inner::Usb(pipe, _) => pipe.write(data),
             Inner::Net(net) => net.write(data),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.inner {
-            Inner::Usb(pipe) => pipe.flush(),
+            Inner::Usb(pipe, _) => pipe.flush(),
             Inner::Net(net) => net.flush(),
         }
     }
@@ -649,6 +667,20 @@ pub(crate) fn ensure_streaming(pipe: &Pipe) -> io::Result<()> {
     Err(board_failure(status.fail))
 }
 
+fn open_packet(url: &str) -> io::Result<([u8; 128], [u8; 8])> {
+    if !valid_url(url) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "公网地址无效"));
+    }
+    let mut token = [0; 8];
+    rand::rngs::OsRng.fill_bytes(&mut token);
+    // A short USB control OUT leaves a zero-filled tail on the board.
+    token[7] |= 1;
+    let mut packet = [0; 128];
+    packet[..url.len()].copy_from_slice(url.as_bytes());
+    packet[120..].copy_from_slice(&token);
+    Ok((packet, token))
+}
+
 pub fn open_board(
     serial: &str,
     settings: &Settings,
@@ -659,17 +691,15 @@ pub fn open_board(
     if !valid_name(&settings.name) {
         return Err(io::Error::other("请先填写公网注册名称"));
     }
+    let (mut packet, token) = open_packet(&settings.url)?;
     let dev = board(serial, usage, check)?.with_timeout(secs);
-    let mut packet = [0u8; 128];
-    let url = settings.url.as_bytes();
-    packet[..url.len()].copy_from_slice(url);
     dev.control(0x41, 0, &mut packet)?;
     wait_status(&dev, Duration::from_secs(35), check, |net| {
         net.state == 4 && net.streaming && net.holding
     })?;
     dev.monitor(ensure_streaming)?;
     Ok(Endpoint {
-        inner: Inner::Usb(dev),
+        inner: Inner::Usb(dev, token),
     })
 }
 

@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "bt-ssh"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arboard",
  "async-channel",
@@ -3378,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "tautog-relay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",

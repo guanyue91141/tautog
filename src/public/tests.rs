@@ -35,6 +35,34 @@ fn frames_keep_following_bytes() {
 }
 
 #[test]
+fn open_keeps_the_full_url_and_reserves_the_sync_token() {
+    let url = format!("wss://a/{}", "b".repeat(112));
+    let (packet, token) = open_packet(&url).unwrap();
+    assert_eq!(&packet[..120], url.as_bytes());
+    assert_eq!(packet[120..], token);
+    assert_eq!(token[7] & 1, 1);
+    assert!(open_packet(&(url + "x")).is_err());
+    let (packet, _) = open_packet(DEFAULT_URL).unwrap();
+    assert!(packet[DEFAULT_URL.len()..120].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn public_usb_sync_discards_previous_ok_and_wrong_markers_before_registration() {
+    let (reader, mut board_tx) = io::pipe().unwrap();
+    let (mut board_rx, writer) = io::pipe().unwrap();
+    let mut pipe = Duplex { reader, writer };
+    write_frame(&mut board_tx, OK, &[]).unwrap();
+    board_tx.write_all(b"P2RXoldtokenP2RXnewtoken").unwrap();
+    write_frame(&mut board_tx, FIND, b"tail").unwrap();
+    drop(board_tx);
+    sync_board(&mut pipe, b"newtoken").unwrap();
+    let mut request = [0; 12];
+    board_rx.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"P2TXnewtoken");
+    assert_eq!(read_frame(&mut pipe).unwrap(), (FIND, b"tail".to_vec()));
+}
+
+#[test]
 fn bind_agrees_and_rejects_other_keys() {
     let server_key = SigningKey::from_bytes(&[9; 32]);
     let client_key = SigningKey::from_bytes(&[4; 32]);
@@ -137,6 +165,98 @@ fn queued_offers_between_select_and_bind_are_consumed_exactly_once() {
 }
 
 #[test]
+fn default_wss_url_matches_the_deployed_host_and_relay_path() {
+    let settings = Settings::default();
+    assert_eq!(
+        settings.url,
+        format!("wss://tautog.guanyue233.cn{}", tautog_relay::DEFAULT_PATH)
+    );
+    assert!(valid_url(&settings.url));
+}
+
+fn check_test_relay() {
+    let host = env::var("TAUTOG_TEST_RELAY_HOST").expect("set the intended relay hostname");
+    assert_eq!(
+        DEFAULT_URL,
+        format!("wss://{host}{}", tautog_relay::DEFAULT_PATH)
+    );
+}
+
+#[test]
+#[ignore = "Requires TAUTOG_TEST_RELAY_HOST and a reachable deployment"]
+fn deployed_wss_accepts_client_registration() {
+    check_test_relay();
+    let limit = Duration::from_secs(10);
+    let mut link = NetLink::connect(DEFAULT_URL, limit, limit).unwrap();
+    link.deadline = Some(Instant::now() + limit);
+    // Stop at CLIENT/OK. Do not load user keys or send discovery to live hosts.
+    register(&mut link, CLIENT, &[]).unwrap();
+}
+
+#[test]
+#[ignore = "Requires TAUTOG_TEST_RELAY_HOST and an idle, provisioned TAUTOG_TEST_BOARD"]
+fn deployed_board_exchanges_encrypted_records() {
+    check_test_relay();
+    let serial = env::var("TAUTOG_TEST_BOARD").expect("set the test board serial");
+    let status = read_status(&Pipe::open(&serial, || Ok(())).unwrap()).unwrap();
+    assert!(status.saved && !status.busy && !status.holding && status.state == 0);
+
+    // Use a fresh identity in memory. No settings file, terminal or user data.
+    let mut seed = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let key = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    let mut client_cfg = Settings::default();
+    client_cfg.set_key(&hex_encode(&key.to_bytes())).unwrap();
+    let public = hex_encode(key.verifying_key().as_bytes());
+    let server_cfg = Settings {
+        name: format!("test-{}", &public[..20]),
+        extra: vec![public],
+        url: DEFAULT_URL.into(),
+        seed: String::new(),
+        active: true,
+    };
+    let usage = BoardUse::default();
+    let result = std::panic::catch_unwind(|| {
+        let mut server = open_board(&serial, &server_cfg, 10, &usage, &|| Ok(())).unwrap();
+        let cancel = server.duplicate();
+        thread::scope(|scope| {
+            // A USB bulk read has no deadline. Interrupt it if the peer fails.
+            let (done, wait) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                if wait.recv_timeout(Duration::from_secs(40)).is_err() {
+                    cancel.stop();
+                }
+            });
+            let registration = server.register_board(&server_cfg).unwrap();
+            // Keep the thread that submitted WinUSB reads alive for the whole exchange.
+            let peer = scope.spawn(|| {
+                let limit = Duration::from_secs(15);
+                let mut client = NetLink::connect(DEFAULT_URL, limit, limit).unwrap();
+                client.deadline = Some(Instant::now() + limit);
+                let psk = client_handshake(&mut client, &client_cfg, &server_cfg.name, &|| Ok(()))
+                    .unwrap();
+                (client, psk)
+            });
+            registration.wait(&mut server, &|| Ok(())).unwrap();
+            let server_psk = registration.finish(&mut server).unwrap();
+            let (mut client, client_psk) = peer.join().unwrap();
+            crate::transport::tests::verify_public_records(
+                &mut client,
+                &mut server,
+                &client_psk,
+                &server_psk,
+            );
+            done.send(()).unwrap();
+        });
+    });
+    usage.finish_cli(Ok(())).unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
 fn public_settings_require_complete_valid_current_fields() {
     let current = serde_json::to_value(Settings::default()).unwrap();
     assert!(Settings::decode(&serde_json::to_vec(&current).unwrap()).is_ok());
@@ -200,7 +320,7 @@ fn invalid_public_file_is_preserved_until_explicit_reset() {
 fn reject_stale_or_invalid_board_layouts() {
     let mut status = [0; 64];
     assert!(parse_net(&status).is_err());
-    status[45] = 1;
+    status[45] = 2;
     assert!(parse_net(&status).is_ok());
     for (idx, value) in [
         (0, 7),
@@ -211,7 +331,7 @@ fn reject_stale_or_invalid_board_layouts() {
         (42, 2),
         (43, 2),
         (44, 2),
-        (45, 2),
+        (45, 1),
     ] {
         let mut invalid = status;
         invalid[idx] = value;

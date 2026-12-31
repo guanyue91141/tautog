@@ -61,6 +61,26 @@ async fn discover(client: &mut Peer, server: &mut Peer) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn registration_deadline_only_closes_unregistered_peers() {
+    let url = start().await;
+    let mut silent = connect_async(&url).await.unwrap().0;
+    let mut partial = connect_async(&url).await.unwrap().0;
+    send(&mut partial, vec![SERVER, 0, 3, b'l']).await;
+    let mut server = register(&url, SERVER, b"lab").await;
+    let mut client = register(&url, CLIENT, b"").await;
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    closed(&mut silent).await;
+    closed(&mut partial).await;
+
+    let offer = discover(&mut client, &mut server).await;
+    send(&mut server, offer).await;
+    assert_eq!(receive(&mut client).await, frame(OFFER, b"lab"));
+}
+
+#[tokio::test]
 async fn concurrent_discovery_never_splices_an_offer_into_the_session() {
     let url = start().await;
     let mut server = register(&url, SERVER, b"lab").await;

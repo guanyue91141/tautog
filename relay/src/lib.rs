@@ -26,6 +26,7 @@ const SELECT: u8 = 5;
 const BIND: u8 = 6;
 const OK: u8 = 7;
 const MAX_FRAME: usize = 256;
+const REGISTRATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 type Socket = WebSocketStream<TcpStream>;
 type ReadHalf = futures_util::stream::SplitStream<Socket>;
@@ -137,7 +138,20 @@ pub async fn run(listener: TcpListener, path: String) -> Result<(), String> {
 }
 
 async fn handle(sock: TcpStream, app: Arc<App>) -> Result<(), String> {
-    let path = app.path.clone();
+    // A board can lose Wi-Fi between the upgrade and the first USB write.
+    // Keep a single deadline across the upgrade and all role frame fragments.
+    let (first, Halves { reader, writer }) =
+        tokio::time::timeout(REGISTRATION_TIMEOUT, read_registration(sock, &app.path))
+            .await
+            .map_err(|_| "等待中继登记超时")??;
+    match first.typ {
+        SERVER => serve(app, first.payload, reader, writer).await,
+        CLIENT if first.payload.is_empty() => client(app, reader, writer).await,
+        _ => Err("未知连接角色".into()),
+    }
+}
+
+async fn read_registration(sock: TcpStream, path: &str) -> Result<(Frame, Halves), String> {
     let ws = accept_hdr_async(sock, |req: &Request, response: Response| {
         if req.uri().path() == path {
             Ok(response)
@@ -152,12 +166,7 @@ async fn handle(sock: TcpStream, app: Arc<App>) -> Result<(), String> {
         inner: reader,
         buf: Vec::new(),
     };
-    let first = reader.frame().await?;
-    match first.typ {
-        SERVER => serve(app, first.payload, reader, writer).await,
-        CLIENT if first.payload.is_empty() => client(app, reader, writer).await,
-        _ => Err("未知连接角色".into()),
-    }
+    Ok((reader.frame().await?, Halves { reader, writer }))
 }
 
 async fn serve(
