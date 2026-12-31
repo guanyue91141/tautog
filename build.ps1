@@ -21,6 +21,31 @@ function Get-TautogCompiler {
     throw '请安装含简体中文语言文件的 Inno Setup 6，或将 ISCC.exe 加入 PATH。'
 }
 
+function Get-TautogFirmwareVersion {
+    $cmake = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'S2-Mini-Bridge\CMakeLists.txt') -Raw
+    if ($cmake -notmatch '(?m)^set\(PROJECT_VER\s+([0-9]+\.[0-9]+\.[0-9]+)\)') {
+        throw '无法读取 S2 固件版本。'
+    }
+    return $Matches[1]
+}
+
+function Sync-TautogDelivery([string]$Out, [string]$Version, [string]$FirmwareVersion) {
+    $dist = Join-Path $PSScriptRoot "S2-Mini-Bridge\dist\S2-Mini-Bridge-pair-$FirmwareVersion.zip"
+    $firmware = Join-Path $Out "S2-Mini-Bridge-pair-$FirmwareVersion.zip"
+    if (Test-Path -LiteralPath $dist) {
+        Copy-Item -LiteralPath $dist -Destination $firmware -Force
+    }
+    $keep = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    [void]$keep.Add("tautog-windows-amd64-$Version-setup.exe")
+    [void]$keep.Add("tautog-linux-amd64-$Version")
+    [void]$keep.Add("S2-Mini-Bridge-pair-$FirmwareVersion.zip")
+    Get-ChildItem -LiteralPath $Out -Force | ForEach-Object {
+        if ($keep.Contains($_.Name)) { return }
+        $drop = if ($_.PSIsContainer) { $_.Name -like 'tautog-*' } else { $_.Name -like 'tautog-*' -or $_.Name -like 'S2-Mini-Bridge-pair-*.zip' }
+        if ($drop) { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+    }
+}
+
 function Install-TautogDesktop([string]$Setup, [string]$Version, [string]$Hash) {
     $log = Join-Path $env:CARGO_TARGET_DIR 'windows-install.log'
     $options = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LOG=""$log"""
@@ -54,20 +79,21 @@ try {
         throw 'Windows 程序与 Cargo 版本不一致。'
     }
     $out = Join-Path $PSScriptRoot '交付'
-    $portable = Join-Path $out 'tautog-windows-amd64.exe'
     $setup = Join-Path $out "tautog-windows-amd64-$version-setup.exe"
     & $iscc /Q "/O$out" "/DAppVersion=$version" "/DClientPath=$client" "/DIconPath=$icon" 'installer\tautog.iss'
-    $files = @($portable, $setup)
     if (!$WindowsOnly) {
         wsl -d Ubuntu -- bash -lc 'bash build-linux.sh'
-        $files += Join-Path $out 'tautog-linux-amd64'
     }
+    $firmwareVersion = Get-TautogFirmwareVersion
+    Sync-TautogDelivery $out $version $firmwareVersion
     $hash = (Get-FileHash -LiteralPath $client).Hash
-    if (!(Test-Path -LiteralPath $portable) -or (Get-FileHash -LiteralPath $portable).Hash -ne $hash) {
-        Copy-Item -LiteralPath $client -Destination $portable
-    }
     & "$PSScriptRoot/agent/install.ps1" -SyncOnly
     if ($Install) { Install-TautogDesktop $setup $version $hash }
+    $files = @(
+        $setup,
+        (Join-Path $out "tautog-linux-amd64-$version"),
+        (Join-Path $out "S2-Mini-Bridge-pair-$firmwareVersion.zip")
+    ) | Where-Object { Test-Path -LiteralPath $_ }
     Get-FileHash -LiteralPath $files
 } finally {
     Pop-Location

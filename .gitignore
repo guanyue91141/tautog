@@ -2,14 +2,11 @@
 /relay/target/
 /交付/S2-Mini-Bridge-pair*.zip
 /交付/tautog-linux-amd64
+/交付/tautog-linux-amd64-*
 /交付/tautog-windows-amd64.exe
 /交付/tautog-windows-amd64-*.exe
-/交付/*/tautog-windows-amd64.exe
-/交付/*/tautog-linux-amd64
-/交付/*/S2-Mini-Bridge-pair*.zip
-/交付/*/SHA256SUMS.txt
+/交付/tautog-*/
 /交付/tautog-*.zip
-/交付/tautog-linux-amd64-*.tar.gz
 /agent/__pycache__/
 /agent/.venv/
 /keys/default.key

@@ -25,4 +25,10 @@ done
 cargo rustc --release --locked --bin bt-ssh -- -C link-arg=--sysroot="$root" -C link-arg=-B"$root/usr/$lib/" -L native="$root/usr/$lib" -L native="$root/$lib"
 bin="$CARGO_TARGET_DIR/release/bt-ssh"
 "$root/$lib/ld-2.28.so" --library-path "$root/$lib:$root/usr/$lib" --list "$bin"
-install -m755 "$bin" 交付/tautog-linux-amd64
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "无法读取桌面版本" >&2
+    exit 1
+fi
+install -m755 "$bin" "交付/tautog-linux-amd64-$version"
+find 交付 -maxdepth 1 -type f \( -name 'tautog-linux-amd64' -o -name 'tautog-linux-amd64-*' \) ! -name "tautog-linux-amd64-$version" -delete

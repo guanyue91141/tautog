@@ -70,7 +70,7 @@ python tools/package_pair.py
 
 上面的 `pio run` 仅编译。八个测试脚本在主机模拟 USB、时钟、无线事件和传输。`test_station.py` 用虚拟时钟检查断电重连、缺失回调、无效关联、地址和网关缺失、TCP 不通、驱动启停失败、USB 挂起及公网接管。`test_transfer.py` 验证只有通过板间握手才结束本次建链等待。`test_public.py` 编译公网状态机和两种角色的无线切换代码，覆盖请求互斥、认证失败、NVS 失败、跨包同步、旧标记、缓冲区满、TCP 选项、断线、关闭和恢复。`test_bridge.py` 的维护输出来自模拟设备。
 
-打包脚本生成 `dist/S2-Mini-Bridge-pair-0.4.4.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。
+打包脚本生成 `dist/S2-Mini-Bridge-pair-0.4.4.zip`，其中含 AP、Station 两套镜像、校验清单、测试工具与本说明。压缩包可离线烧录，文档中的板卡图和源码链接请从[仓库](https://github.com/guanyue91141/tautog)查看。复制到 `交付/` 时只保留这一份最新固件包。桌面构建会同步该文件，并删除 `交付/` 中的旧版本固件包。
 
 ## 通过本机 USB 维护
 

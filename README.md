@@ -46,7 +46,7 @@ flowchart LR
 
 ## 第一次连接
 
-1. 从 `交付/` 选择与系统匹配的程序，或按[构建指南](BUILD.md)生成。Windows x64 双击 `tautog-windows-amd64-0.5.3-setup.exe` 安装，然后打开「无线终端」。也可直接运行便携版 `tautog-windows-amd64.exe`。Linux / UOS amd64 在图形桌面执行 `chmod +x tautog-linux-amd64`，然后执行 `./tautog-linux-amd64`。
+1. 从 `交付/` 选择与系统匹配的程序，或按[构建指南](BUILD.md)生成。该目录只保留当前版本的 `tautog-windows-amd64-0.5.3-setup.exe`、`tautog-linux-amd64-0.5.3` 和 `S2-Mini-Bridge-pair-0.4.4.zip`。Windows x64 双击安装包，然后打开「无线终端」。Linux / UOS amd64 在图形桌面执行 `chmod +x tautog-linux-amd64-0.5.3`，然后执行 `./tautog-linux-amd64-0.5.3`。
 2. 在两端右上角选择同一种模式。蓝牙模式先完成系统配对再点 **刷新**。无线模式先[编译并烧录成对固件](S2-Mini-Bridge/README.md)，再接入板卡。公网模式按[公网配网与授权](交付/使用说明.md#公网模式)操作。
 3. **被维护电脑**选择服务端、设备和 Shell。蓝牙模式设置 6 位固定码。点 **开始监听**。
 4. **运维电脑**选择客户端和设备。蓝牙模式输入相同固定码。点 **连接终端**，输入 `whoami` 确认当前账户。

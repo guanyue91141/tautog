@@ -9,9 +9,10 @@ AP 断电或换口后，让 Station 保持供电。连续 15 秒未完成板间�
 板卡的公网连接启用 TCP_NODELAY，缩短按键和小包回复的等待时间。
 中继要求在接入后 15 秒内完成 WebSocket 升级和首帧登记，登记完成后可保持长连接。
 桌面安装、固件更新和中继部署分别进行。安装包不会写入板卡。
-Windows x64 可运行 tautog-windows-amd64-0.5.3-setup.exe 安装，或直接打开便携版 tautog-windows-amd64.exe。
-安装后从桌面或开始菜单打开「无线终端」。默认接收目录为 %LOCALAPPDATA%\Programs\Tautog。便携版以前收到的文件留在原目录。
-Linux 和统信 UOS x86_64 运行 tautog-linux-amd64。若从 ZIP 解压后没有执行权限，请在程序目录执行 chmod +x ./tautog-linux-amd64。
+交付目录只保留 tautog-windows-amd64-0.5.3-setup.exe、tautog-linux-amd64-0.5.3 和 S2-Mini-Bridge-pair-0.4.4.zip。不提供说明压缩包或无版本号的程序副本。
+Windows x64 运行 tautog-windows-amd64-0.5.3-setup.exe 安装。
+安装后从桌面或开始菜单打开「无线终端」。默认接收目录为 %LOCALAPPDATA%\Programs\Tautog。以前收到的文件留在原目录。
+Linux 和统信 UOS x86_64 直接运行 tautog-linux-amd64-0.5.3。若没有执行权限，请在程序目录执行 chmod +x ./tautog-linux-amd64-0.5.3。
 
 连接后双方都能点「发送文件」，从系统文件选择框中多选，确认后按顺序传输。对端自动接收，优先保存在程序所在目录，目录不可写时改用下载目录。同名文件自动编号。
 Windows 使用系统文件选择框，UOS 使用 Deepin 文件管理器的选择框，其他 Linux 桌面使用 xdg-desktop-portal。

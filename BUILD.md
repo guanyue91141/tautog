@@ -36,7 +36,13 @@ Cargo 从 `vendor/egui-winit` 构建 0.31.1，来源为 crates.io 同版本（�
 | `./build.ps1 -Install:$false` | 构建双端并打包，跳过桌面安装 |
 | `bash build-linux.sh` | 在原生 x86_64 Linux 或 WSL 中单独构建 Linux 版 |
 
-`交付/` 中的产物包括 `tautog-windows-amd64.exe`、`tautog-windows-amd64-<版本>-setup.exe` 和 `tautog-linux-amd64`。脚本读取 Cargo 返回的程序和图标路径。Windows 程序文件属性和安装包采用 `Cargo.toml` 的版本。程序窗口、安装向导与多尺寸 Windows 图标共用 [PNG 原图](assets/tautog-icon-bridge.png)。
+`交付/` 只保留当前版本的三个程序文件，文件名都带版本号：
+
+- `tautog-windows-amd64-<版本>-setup.exe`
+- `tautog-linux-amd64-<版本>`
+- `S2-Mini-Bridge-pair-<固件版本>.zip`
+
+不在该目录放置无版本号的便携程序、桌面 ZIP、Linux tar.gz、说明压缩包或旧版本。构建结束时删除这些旧文件。已有当前固件包时，从 `S2-Mini-Bridge/dist/` 同步到 `交付/`。脚本读取 Cargo 返回的程序和图标路径。Windows 程序文件属性和安装包采用 `Cargo.toml` 的版本。程序窗口、安装向导与多尺寸 Windows 图标共用 [PNG 原图](assets/tautog-icon-bridge.png)。
 
 安装前先正常退出无线终端。安装器使用 [AppMutex](https://jrsoftware.org/inno-setup/documentation/topic_setup_appmutex.htm) 检测正在运行的窗口，检测到时保留会话并取消静默安装。安装后脚本核对卸载记录、程序 SHA-256 和终端接口。安装日志保存在 `%LOCALAPPDATA%\tautog-build\windows-install.log`。
 
@@ -81,13 +87,13 @@ xvfb-run -a sh -c 'unset WAYLAND_DISPLAY && TAUTOG_ISOLATED_X11="$DISPLAY" cargo
 
 ### 公网命令行
 
-先按[使用说明](交付/使用说明.md#公网模式)准备当前用户的 `public.json`。以下示例使用 Linux 可执行文件，Windows 对应程序为 `tautog-windows-amd64.exe`。序列号替换为目标板的 12 位十六进制编号。配网命令从环境读取 `TAUTOG_WIFI_SSID` 和 `TAUTOG_WIFI_PSK`。开放网络将后者设置为空串，执行后清除这两个环境变量。
+先按[使用说明](交付/使用说明.md#公网模式)准备当前用户的 `public.json`。以下示例使用 `交付/` 中的 Linux 程序，把 `<版本>` 换成 `Cargo.toml` 的版本。Windows 安装后的程序位于 `%LOCALAPPDATA%\Programs\Tautog\tautog-windows-amd64.exe`，参数相同。序列号替换为目标板的 12 位十六进制编号。配网命令从环境读取 `TAUTOG_WIFI_SSID` 和 `TAUTOG_WIFI_PSK`。开放网络将后者设置为空串，执行后清除这两个环境变量。
 
 ```sh
-./tautog-linux-amd64 --public-join 001122334455
-./tautog-linux-amd64 --public-serve 001122334455 8 15 0 18
-./tautog-linux-amd64 --public-client lab-01 8 15 18
-./tautog-linux-amd64 --public-stop 001122334455
+./tautog-linux-amd64-<版本> --public-join 001122334455
+./tautog-linux-amd64-<版本> --public-serve 001122334455 8 15 0 18
+./tautog-linux-amd64-<版本> --public-client lab-01 8 15 18
+./tautog-linux-amd64-<版本> --public-stop 001122334455
 ```
 
 服务端和客户端分别运行在两台电脑上。服务端位置参数依次为序列号、发送分块 KiB（1 至 8）、写入超时秒数（3 至 120）、Shell 索引（0 至 2，按界面顺序）、连接等待秒数（5 至 90）。客户端用主机名替代序列号，省略 Shell 索引。服务端可追加 `--allow-proxy`，客户端可追加 `--socks 1080`。独立配网及服务进程核对板卡当前状态后记录序列号，返回时恢复该板。参数校验失败、打开失败或布局不符时跳过恢复。异常中断后可用 `--public-stop` 单独恢复。桌面服务跨自动重试持有板卡，最终停止时恢复。

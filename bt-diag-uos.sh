@@ -547,7 +547,7 @@ echo "输出文件: $REPORT_PATH"
 
     # Also check if tautog binary exists in current directory or ~/.local/bin
     echo "--- tautog 兼容性快照（不读取 settings.json） ---"
-    for cand in ./tautog-linux-amd64 "$HOME/.local/bin/tautog"; do
+    for cand in ./tautog-linux-amd64 ./tautog-linux-amd64-* "$HOME/.local/bin/tautog"; do
         if [ -e "$cand" ]; then
             ls -la "$cand" 2>&1 || true
             if command -v ldd >/dev/null 2>&1; then
