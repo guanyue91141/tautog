@@ -10,6 +10,8 @@ mod instance;
 #[cfg(windows)]
 #[path = "instance_windows.rs"]
 mod instance;
+#[cfg(test)]
+mod layout_tests;
 mod proxy_browser;
 mod public_mode;
 use public_mode::{PublicBoard, WifiAction, WifiTask};
@@ -1907,6 +1909,7 @@ impl App {
                             ui.close_menu();
                         }
                         ScrollArea::vertical()
+                            .id_salt("session-log")
                             .max_height(260.)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
@@ -1920,11 +1923,14 @@ impl App {
         );
         if self.cfg.server {
             ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-                ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    for s in &self.log {
-                        ui.label(RichText::new(s).color(dim).monospace().size(14.));
-                    }
-                });
+                ScrollArea::vertical()
+                    .id_salt("service-log")
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for s in &self.log {
+                            ui.label(RichText::new(s).color(dim).monospace().size(14.));
+                        }
+                    });
             });
         } else if self.screen_visible() {
             let tx = self.job.as_ref().filter(|_| self.active).map(|s| &s.tx);
@@ -2001,11 +2007,14 @@ impl App {
                         inner.max,
                     )),
                     |ui| {
-                        ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                            for m in self.log.iter().rev().take(3).rev() {
-                                ui.label(RichText::new(m).color(dim).monospace());
-                            }
-                        });
+                        ScrollArea::vertical()
+                            .id_salt("connection-errors")
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for m in self.log.iter().rev().take(3).rev() {
+                                    ui.label(RichText::new(m).color(dim).monospace());
+                                }
+                            });
                     },
                 );
             }
@@ -2364,7 +2373,10 @@ impl eframe::App for App {
                 p.rect_filled(left, 13, WHITE);
                 p.rect_stroke(left, 13, Stroke::new(1_f32, LINE), StrokeKind::Inside);
                 ui.scope_builder(UiBuilder::new().max_rect(left.shrink(19.)), |ui| {
+                    // Sibling scopes share a persistent id. The log must never
+                    // reuse the sidebar's scroll offset or drag rectangle.
                     ScrollArea::vertical()
+                        .id_salt(("sidebar", self.medium(), self.cfg.server))
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.side(ui));
                 });
