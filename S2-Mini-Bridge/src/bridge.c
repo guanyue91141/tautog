@@ -227,6 +227,9 @@ bool transfer(int fd, bridge_buffers_t *buffers)
     uint32_t bytes = 0;
     bool usb_full = false;
     report_link(generation, key);
+#if !BRIDGE_AP
+    station_end_wait();
+#endif
     mbedtls_platform_zeroize(key, sizeof(key));
     ESP_LOGI(TAG, "connected");
     while (tud_mounted() && !tud_suspended()) {

@@ -54,6 +54,10 @@ void watchdog_progress(void) {}
 static uint8_t a[N],b[N],out_a[N],out_b[N];
 static size_t at,bt,ra,rb,ticks;
 static bool linked, est_bad_magic, force_reset, draining;
+static unsigned wait_ends;
+#if !BRIDGE_AP
+void station_end_wait(void) { assert(linked); ++wait_ends; }
+#endif
 static size_t limit=N;
 static bool bulk;
 // Use distinct bytes on successive laps of the ring. Compare the long
@@ -234,6 +238,9 @@ int main(void) {
     est_peer[0] = 'X';
     est_bad_magic = true;
     assert(!establish(1, gen, key));
+    reset_est();
+    est_peer[0] = 'X';
+    assert(!transfer(1, &buffers) && !linked && !wait_ends);
     est_bad_magic = false;
 
     // Full bidirectional transfer (including establish() inside transfer()) with backpressure.
@@ -241,6 +248,7 @@ int main(void) {
     for (size_t i = 0; i < N; i++) { a[i] = (uint8_t)((i * 13) ^ (i >> 9) ^ (i >> 11)); b[i] = (uint8_t)((i * 29) ^ (i >> 5) ^ (i >> 11)); }
     transfer(1, &buffers);
     assert(!linked && ra == N && rb == N);
+    assert(wait_ends == (BRIDGE_AP ? 0 : 1));
     assert(waits > 0 && pressure[0] && pressure[1]);
     assert(!memcmp(out_a, b, N) && !memcmp(out_b, a, N));
 

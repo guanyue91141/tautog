@@ -20,16 +20,38 @@ static esp_netif_t *extra_sta;
 #endif
 #if !BRIDGE_AP
 static portMUX_TYPE wifi_guard = portMUX_INITIALIZER_UNLOCKED;
-static bool sta_associated;
-static bool sta_connecting;
-// USB suspension can stop polling beyond half a 32-bit tick cycle.
+typedef enum { PAIR_STARTING, PAIR_IDLE, PAIR_CONNECTING, PAIR_ASSOCIATED, PAIR_PAUSED } pair_state_t;
+static pair_state_t sta_state = PAIR_STARTING;
 static int64_t retry_at_us;
 static unsigned backoff_s = 1;
+
+// Only the bridge task owns this clock. Each attempt may span several polls.
+// Neither Wi-Fi events nor a TCP connect extend the peer handshake deadline.
+enum { PAIR_TIMEOUT_US = 15 * 1000000, DRIVER_RETRY_US = 3 * 1000000 };
+static int64_t pair_deadline_us;
+static bool start_pending;
+
+void station_end_wait(void)
+{
+    // An unfinished driver start must still be retried when USB wakes.
+    if (!start_pending) pair_deadline_us = 0;
+}
+
+static void prepare_station(pair_state_t state)
+{
+    portENTER_CRITICAL(&wifi_guard);
+    sta_state = state;
+    retry_at_us = 0;
+    backoff_s = 1;
+    portEXIT_CRITICAL(&wifi_guard);
+    pair_deadline_us = 0;
+    start_pending = false;
+}
 
 // Caller owns wifi_guard. Both failure paths use the same retry clock.
 static void defer_retry(void)
 {
-    sta_connecting = false;
+    sta_state = PAIR_IDLE;
     retry_at_us = esp_timer_get_time() + backoff_s * 1000000;
     if (backoff_s < 3) ++backoff_s;
 }
@@ -40,20 +62,14 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     (void)base;
     (void)data;
     portENTER_CRITICAL(&wifi_guard);
-    if (id == WIFI_EVENT_STA_START) {
-        sta_associated = false;
-        sta_connecting = false;
-        backoff_s = 1;
-        retry_at_us = 0;
-    } else if (id == WIFI_EVENT_STA_CONNECTED) {
-        sta_associated = true;
-        sta_connecting = false;
+    if (id == WIFI_EVENT_STA_START && sta_state == PAIR_STARTING) {
+        sta_state = PAIR_IDLE;
+    } else if (id == WIFI_EVENT_STA_CONNECTED && sta_state == PAIR_CONNECTING) {
+        sta_state = PAIR_ASSOCIATED;
         backoff_s = 1;
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         diag_add(WIFI_LOST, 1);
-        sta_associated = false;
-        if (external_mode) sta_connecting = false;
-        else defer_retry();
+        if (sta_state == PAIR_CONNECTING || sta_state == PAIR_ASSOCIATED) defer_retry();
     }
     portEXIT_CRITICAL(&wifi_guard);
 }
@@ -163,17 +179,47 @@ void radio_start(void)
 }
 
 #if !BRIDGE_AP
+// Called between peer attempts, never inside transfer() or the event loop.
+// A failed start leaves the driver stopped: retry only that step after 3 s.
+static bool station_running(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (!pair_deadline_us) pair_deadline_us = now + PAIR_TIMEOUT_US;
+    if (now < pair_deadline_us) return !start_pending;
+    if (public_pending() || public_holding()) return false;
+
+    if (!start_pending) {
+        ESP_LOGW("S2", "Pair handshake overdue, restarting Station Wi-Fi");
+        esp_err_t err = esp_wifi_stop();
+        if (err != ESP_OK) {
+            ESP_LOGW("S2", "Station stop failed: %d", err);
+            pair_deadline_us = esp_timer_get_time() + DRIVER_RETRY_US;
+            return false;
+        }
+    }
+    prepare_station(PAIR_STARTING);
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGW("S2", "Station start failed: %d", err);
+        start_pending = true;
+        pair_deadline_us = esp_timer_get_time() + DRIVER_RETRY_US;
+    } else if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) {
+        ESP_LOGW("S2", "Could not disable Station power saving");
+    }
+    return false;
+}
+
 bool station_ready(uint32_t *gateway)
 {
-    if (external_mode) return false;
+    if (external_mode || !station_running()) return false;
     esp_netif_ip_info_t ip = {0};
     wifi_ap_record_t ap;
     bool associated = false;
     bool should_connect = false;
     portENTER_CRITICAL(&wifi_guard);
-    associated = sta_associated;
-    if (!sta_associated && !sta_connecting && esp_timer_get_time() >= retry_at_us) {
-        sta_connecting = true;
+    associated = sta_state == PAIR_ASSOCIATED;
+    if (sta_state == PAIR_IDLE && esp_timer_get_time() >= retry_at_us) {
+        sta_state = PAIR_CONNECTING;
         should_connect = true;
     }
     portEXIT_CRITICAL(&wifi_guard);
@@ -182,13 +228,13 @@ bool station_ready(uint32_t *gateway)
         if (err != ESP_OK) {
             portENTER_CRITICAL(&wifi_guard);
             // A failed request may never produce a DISCONNECTED event.
-            if (sta_connecting) defer_retry();
+            if (sta_state == PAIR_CONNECTING) defer_retry();
             portEXIT_CRITICAL(&wifi_guard);
         }
         return false;
     }
     if (!associated || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
-    if (esp_netif_get_ip_info(network, &ip) != ESP_OK || !ip.gw.addr) return false;
+    if (esp_netif_get_ip_info(network, &ip) != ESP_OK || !ip.ip.addr || !ip.gw.addr) return false;
     *gateway = ip.gw.addr;
     diag_set(RSSI, (uint32_t)(int32_t)ap.rssi);
     return true;
@@ -204,8 +250,11 @@ bool radio_enter_external(void)
 #if BRIDGE_AP
     if (!extra_sta) extra_sta = esp_netif_create_default_wifi_sta();
     if (!extra_sta) return false;
-#endif
     if (esp_wifi_stop() != ESP_OK) return false;
+#else
+    if (!start_pending && esp_wifi_stop() != ESP_OK) return false;
+    prepare_station(PAIR_PAUSED);
+#endif
     external_mode = true;
     if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
         radio_restore_pair();
@@ -225,12 +274,7 @@ bool radio_restore_pair(void)
 #else
     if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
         esp_wifi_set_config(WIFI_IF_STA, &saved_pair) != ESP_OK) return false;
-    portENTER_CRITICAL(&wifi_guard);
-    sta_associated = false;
-    sta_connecting = false;
-    retry_at_us = 0;
-    backoff_s = 1;
-    portEXIT_CRITICAL(&wifi_guard);
+    prepare_station(PAIR_STARTING);
 #endif
     if (esp_wifi_start() != ESP_OK) return false;
     external_mode = false;

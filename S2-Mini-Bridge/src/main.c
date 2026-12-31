@@ -74,12 +74,17 @@ static void bridge(void *arg)
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
     for (;;) {
         watchdog_progress();
-        if (public_pending() || public_holding()) {
+        bool external = public_pending() || public_holding();
+        bool pairing = !external && tud_mounted() && !tud_suspended();
+#if !BRIDGE_AP
+        if (!pairing) station_end_wait();
+#endif
+        if (external) {
             public_service();
             vTaskDelay(1);
             continue;
         }
-        if (tud_mounted() && !tud_suspended()) {
+        if (pairing) {
             int fd = peer_socket();
             if (fd >= 0) {
                 bool drained = transfer(fd, buffers);

@@ -24,7 +24,7 @@ void schedule_wake(void){}
 void fault_control(uint8_t op, bool ack){(void)op; (void)ack;}
 void fault_read(uint8_t *data){memcpy(data,"UF03",4);}
 void perf_read(uint8_t *data){ memcpy(data,"PF03",4); }
-#define BRIDGE_VERSION "0.4.3"
+#define BRIDGE_VERSION "0.4.4"
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))

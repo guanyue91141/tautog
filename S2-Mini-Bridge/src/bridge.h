@@ -30,7 +30,10 @@ void perf_read(uint8_t *data);
 int radio_rssi(void);
 void usb_start(void);
 void radio_start(void);
+#if !BRIDGE_AP
+void station_end_wait(void);
 bool station_ready(uint32_t *gateway);
+#endif
 int peer_socket(void);
 bool transfer(int fd, bridge_buffers_t *buffers);
 void peer_close(int fd, bool drained);
